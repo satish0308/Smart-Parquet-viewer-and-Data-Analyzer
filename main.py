@@ -301,6 +301,7 @@ class DataStudioApp:
                     ui.button('All', on_click=self._select_all_columns).props('dense flat outline rounded text-[10px]')
                     ui.button('None', on_click=self._deselect_all_columns).props('dense flat outline rounded text-[10px]')
                     ui.button('Numeric', on_click=self._select_numeric_columns).props('dense flat outline rounded text-[10px]')
+                    ui.button('Text', on_click=self._select_text_columns).props('dense flat outline rounded text-[10px]')
 
                 ui.button('Apply', icon='check', on_click=self._apply_columns_to_formula).classes('modern-btn-primary text-[10px] px-2 py-0.5')
 
@@ -376,7 +377,7 @@ class DataStudioApp:
         if df is None:
             return
         self.selected_columns = set(df.columns)
-        for col, chk in self.col_checkboxes.items():
+        for chk in self.col_checkboxes.values():
             chk.value = True
         if self.lbl_drawer_col_count:
             self.lbl_drawer_col_count.set_text(f"{len(df.columns)}/{len(df.columns)}")
@@ -384,7 +385,7 @@ class DataStudioApp:
     def _deselect_all_columns(self):
         """Deselect all columns."""
         self.selected_columns.clear()
-        for chk in self.col_checkboxes.items():
+        for chk in self.col_checkboxes.values():
             chk.value = False
         df = self.current_df
         if df is not None and self.lbl_drawer_col_count:
@@ -407,6 +408,24 @@ class DataStudioApp:
 
         if self.lbl_drawer_col_count:
             self.lbl_drawer_col_count.set_text(f"{len(numeric_cols)}/{len(df.columns)}")
+
+    def _select_text_columns(self):
+        """Select only text / non-numeric columns."""
+        df = self.current_df
+        if df is None:
+            return
+        text_cols = set()
+        for col, dtype in zip(df.columns, df.dtypes):
+            dt_str = str(dtype).lower()
+            if not any(t in dt_str for t in ('int', 'float', 'decimal', 'numeric')):
+                text_cols.add(col)
+
+        self.selected_columns = text_cols
+        for col, chk in self.col_checkboxes.items():
+            chk.value = (col in text_cols)
+
+        if self.lbl_drawer_col_count:
+            self.lbl_drawer_col_count.set_text(f"{len(text_cols)}/{len(df.columns)}")
 
     def _apply_columns_to_formula(self):
         """Convert selected columns from drawer into SQL SELECT statement in top formula bar and execute."""
@@ -531,8 +550,8 @@ class DataStudioApp:
     # PAGE CONTAINERS (MULTI-PAGE SPA)
     # ==========================================
     def _render_page_containers(self):
-        """Render distinct page views, showing only the active page."""
-        with ui.column().classes('w-full min-h-[calc(100vh-100px)] p-4 md:p-6 gap-5 max-w-[1700px] mx-auto'):
+        """Render distinct page views, showing only the active page with full-width responsive scaling."""
+        with ui.column().classes('w-full min-h-[calc(100vh-80px)] p-3 md:p-4 gap-4'):
             # PAGE 1: DATA CATALOG & INGESTION
             self.pages['catalog'] = ui.column().classes('w-full gap-5')
             with self.pages['catalog']:
@@ -3037,11 +3056,107 @@ def sheet_view(table_name: str):
         query_engine.register_table(table_name, df)
         query_engine.register_table('parquet_data', df)
 
+    all_initial_cols = list(df.columns) if df is not None else []
     state = {
         'active_cell_val': None,
         'active_cell_col': None,
         'active_row_data': None,
+        'selected_columns': set(all_initial_cols),
+        'pinned_columns': {},
+        'col_checkboxes': {},
+        'last_result_df': df.head(1000) if df is not None else None,
     }
+
+    # Column Selection / Projection Dialog
+    with ui.dialog() as dlg_columns, ui.card().classes('p-4 modern-card gap-3 w-80 md:w-96 max-h-[85vh] flex flex-col border border-gray-200 dark:border-gray-800 shadow-2xl'):
+        with ui.row().classes('w-full items-center justify-between border-b pb-2 border-gray-200 dark:border-gray-800'):
+            with ui.row().classes('items-center gap-1.5'):
+                ui.icon('tune', size='20px').classes('text-indigo-500')
+                ui.label('Column Projection').classes('text-sm font-bold')
+            lbl_dialog_col_count = ui.badge(f"{len(all_initial_cols)}/{len(all_initial_cols)}", color='indigo').props('rounded outline text-[10px]')
+            ui.button(icon='close', on_click=dlg_columns.close).props('dense flat round size="sm"').classes('text-gray-400')
+
+        txt_dialog_search = ui.input(placeholder='Search columns...').props('dense outlined rounded clearable').classes('w-full text-xs')
+
+        with ui.row().classes('w-full items-center justify-between text-xs'):
+            with ui.row().classes('items-center gap-1'):
+                def _st_select_all():
+                    state['selected_columns'] = set(all_initial_cols)
+                    for chk in state['col_checkboxes'].values():
+                        chk.value = True
+                    lbl_dialog_col_count.set_text(f"{len(all_initial_cols)}/{len(all_initial_cols)}")
+                ui.button('All', on_click=_st_select_all).props('dense flat outline rounded text-[10px]')
+
+                def _st_deselect_all():
+                    state['selected_columns'].clear()
+                    for chk in state['col_checkboxes'].values():
+                        chk.value = False
+                    lbl_dialog_col_count.set_text(f"0/{len(all_initial_cols)}")
+                ui.button('None', on_click=_st_deselect_all).props('dense flat outline rounded text-[10px]')
+
+                def _st_select_numeric():
+                    if df is None: return
+                    num_cols = {c for c, dt in zip(df.columns, df.dtypes) if any(t in str(dt).lower() for t in ('int', 'float', 'decimal', 'numeric'))}
+                    state['selected_columns'] = num_cols
+                    for col, chk in state['col_checkboxes'].items():
+                        chk.value = (col in num_cols)
+                    lbl_dialog_col_count.set_text(f"{len(num_cols)}/{len(all_initial_cols)}")
+                ui.button('Numeric', on_click=_st_select_numeric).props('dense flat outline rounded text-[10px]')
+
+                def _st_select_text():
+                    if df is None: return
+                    txt_cols = {c for c, dt in zip(df.columns, df.dtypes) if not any(t in str(dt).lower() for t in ('int', 'float', 'decimal', 'numeric'))}
+                    state['selected_columns'] = txt_cols
+                    for col, chk in state['col_checkboxes'].items():
+                        chk.value = (col in txt_cols)
+                    lbl_dialog_col_count.set_text(f"{len(txt_cols)}/{len(all_initial_cols)}")
+                ui.button('Text', on_click=_st_select_text).props('dense flat outline rounded text-[10px]')
+
+            def _st_apply_columns():
+                active_sel = [c for c in all_initial_cols if c in state['selected_columns']]
+                if not active_sel:
+                    ui.notify('Please select at least one column', type='warning')
+                    return
+                col_sql = "*" if len(active_sel) == len(all_initial_cols) else ", ".join([f'"{c}"' for c in active_sel])
+                txt_formula.value = f"SELECT {col_sql} FROM {table_name} LIMIT 1000;"
+                dlg_columns.close()
+                _run_standalone_query()
+                ui.notify(f"Projected {len(active_sel)} of {len(all_initial_cols)} columns", type='positive')
+
+            ui.button('Apply', icon='check', on_click=_st_apply_columns).classes('modern-btn-primary text-[10px] px-2 py-0.5')
+
+        container_dialog_cols = ui.column().classes('w-full flex-1 overflow-y-auto gap-1 pr-1 max-h-[50vh]')
+
+        def _refresh_dialog_columns():
+            container_dialog_cols.clear()
+            state['col_checkboxes'].clear()
+            term = (txt_dialog_search.value or '').strip().lower()
+            with container_dialog_cols:
+                for col in all_initial_cols:
+                    if term and term not in col.lower():
+                        continue
+                    dt_str = str(df.schema.get(col, '')) if df is not None else ''
+                    is_num = any(t in dt_str.lower() for t in ('int', 'float', 'decimal', 'numeric'))
+                    b_color = 'emerald' if is_num else 'indigo'
+                    with ui.row().classes('w-full items-center justify-between py-0.5 px-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors'):
+                        def _make_handler(c_name):
+                            def _h(e):
+                                if e.value:
+                                    state['selected_columns'].add(c_name)
+                                else:
+                                    state['selected_columns'].discard(c_name)
+                                lbl_dialog_col_count.set_text(f"{len(state['selected_columns'].intersection(all_initial_cols))}/{len(all_initial_cols)}")
+                            return _h
+                        chk = ui.checkbox(
+                            col,
+                            value=(col in state['selected_columns']),
+                            on_change=_make_handler(col)
+                        ).props('dense size="xs"').classes('text-xs flex-1 truncate font-mono')
+                        state['col_checkboxes'][col] = chk
+                        ui.badge(dt_str, color=b_color).props('rounded outline').classes('text-[9px] px-1 py-0 ml-1')
+
+        txt_dialog_search.on('input', _refresh_dialog_columns)
+        _refresh_dialog_columns()
 
     # Window Header
     with ui.header().classes('p-3 px-5 modern-card flex items-center justify-between gap-4 border-b border-gray-200 dark:border-gray-800'):
@@ -3063,14 +3178,14 @@ def sheet_view(table_name: str):
             ui.badge(f"{dataset['cols']} cols", color='purple').props('rounded outline').classes('text-xs font-bold')
             ui.badge(dataset['size_str'], color='emerald').props('rounded outline').classes('text-xs font-bold')
 
-    # Main Body Container
-    with ui.column().classes('w-full h-[calc(100vh-65px)] p-4 gap-3 max-w-[1900px] mx-auto'):
+    # Main Body Container (Fluid 100% width on any resolution or zoom level)
+    with ui.column().classes('w-full h-[calc(100vh-65px)] p-3 md:p-4 gap-2.5'):
         # Formula Bar
-        with ui.element('div').classes('formula-bar-box w-full p-2.5 flex items-center gap-2 flex-wrap border border-gray-200 dark:border-gray-800'):
+        with ui.element('div').classes('formula-bar-box w-full p-2 flex items-center gap-2 flex-wrap border border-gray-200 dark:border-gray-800'):
             with ui.element('div').classes('w-7 h-7 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center flex-shrink-0'):
                 ui.label('fx').classes('text-sm font-black font-serif italic text-indigo-400 select-none')
 
-            txt_formula = ui.input(value=f"SELECT * FROM {table_name} LIMIT 1000;").props('dense outlined rounded clearable').classes('flex-1 min-w-[320px] font-mono text-xs')
+            txt_formula = ui.input(value=f"SELECT * FROM {table_name} LIMIT 1000;").props('dense outlined rounded clearable').classes('flex-1 min-w-[280px] font-mono text-xs')
             badge_rows = ui.badge(f"{min(1000, dataset['rows']):,} rows", color='indigo').props('rounded outline').classes('text-[11px] font-mono')
             badge_latency = ui.badge('⚡ 0.0 ms', color='emerald').props('rounded outline').classes('text-[11px] font-mono')
             lbl_cell_info = ui.badge('Click cell to inspect', color='gray').props('rounded outline').classes('text-[11px] font-mono text-gray-400')
@@ -3082,10 +3197,61 @@ def sheet_view(table_name: str):
                     ui.menu_item('📦 Copy Row (JSON)', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(json.dumps(state["active_row_data"], indent=2, default=str))});') if state['active_row_data'] else ui.notify('Click a cell first', type='warning'))
                     ui.menu_item('🏷️ Copy Column Headers', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(", ".join(df.columns))});') if df is not None else None)
 
+            # Gear Button for Column Projection / Selection
+            btn_gear = ui.button(icon='settings', on_click=dlg_columns.open).props('dense flat outline rounded text-xs text-gray-400 hover:text-indigo-400')
+            with btn_gear:
+                ui.tooltip('Columns & Projection Manager')
+
             btn_run = ui.button('Run', icon='play_arrow').classes('modern-btn-primary text-xs px-3 py-1 font-bold')
 
         # Grid Box
         grid_box = ui.column().classes('w-full flex-1')
+
+        # Live Bottom Aggregation Bar
+        with ui.element('div').classes('w-full p-2 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-3 text-xs flex-wrap font-mono shadow-sm'):
+            with ui.row().classes('items-center gap-2'):
+                ui.icon('calculate', size='16px').classes('text-indigo-500')
+                lbl_stat_cell = ui.label('Click any cell to compute live column aggregations').classes('text-gray-400 font-semibold')
+            with ui.row().classes('items-center gap-2 flex-wrap'):
+                lbl_stat_count = ui.badge('COUNT: -', color='indigo').props('rounded outline').classes('text-[11px]')
+                lbl_stat_sum = ui.badge('SUM: -', color='emerald').props('rounded outline').classes('text-[11px]')
+                lbl_stat_avg = ui.badge('AVG: -', color='purple').props('rounded outline').classes('text-[11px]')
+                lbl_stat_min = ui.badge('MIN: -', color='blue').props('rounded outline').classes('text-[11px]')
+                lbl_stat_max = ui.badge('MAX: -', color='rose').props('rounded outline').classes('text-[11px]')
+
+        def _update_standalone_aggregations(col_name: str, cur_df: pl.DataFrame):
+            if not col_name or cur_df is None or col_name not in cur_df.columns:
+                return
+            try:
+                series = cur_df[col_name]
+                dt = str(series.dtype).lower()
+                is_num = any(n in dt for n in ('int', 'float', 'decimal', 'numeric'))
+                total_r = len(series)
+                non_null = series.drop_nulls().len()
+                null_cnt = total_r - non_null
+
+                lbl_stat_cell.set_text(f"Column: [{col_name}] ({series.dtype})")
+                lbl_stat_count.set_text(f"COUNT: {non_null:,} ({null_cnt:,} null)")
+
+                if is_num:
+                    s_sum = series.sum()
+                    s_mean = series.mean()
+                    s_min = series.min()
+                    s_max = series.max()
+                    lbl_stat_sum.set_text(f"SUM: {s_sum:,.2f}" if isinstance(s_sum, float) else f"SUM: {s_sum:,}")
+                    lbl_stat_avg.set_text(f"AVG: {s_mean:,.2f}" if s_mean is not None else "AVG: N/A")
+                    lbl_stat_min.set_text(f"MIN: {s_min:,.2f}" if isinstance(s_min, float) else f"MIN: {s_min:,}")
+                    lbl_stat_max.set_text(f"MAX: {s_max:,.2f}" if isinstance(s_max, float) else f"MAX: {s_max:,}")
+                else:
+                    n_unq = series.n_unique()
+                    min_val = str(series.drop_nulls().min())[:15] if non_null > 0 else "N/A"
+                    max_val = str(series.drop_nulls().max())[:15] if non_null > 0 else "N/A"
+                    lbl_stat_sum.set_text(f"DISTINCT: {n_unq:,}")
+                    lbl_stat_avg.set_text(f"NULLS: {null_cnt:,}")
+                    lbl_stat_min.set_text(f"MIN: {min_val}")
+                    lbl_stat_max.set_text(f"MAX: {max_val}")
+            except Exception:
+                pass
 
         def _on_standalone_cell_click(e):
             args = getattr(e, 'args', {})
@@ -3100,13 +3266,37 @@ def sheet_view(table_name: str):
             if len(val_disp) > 28:
                 val_disp = val_disp[:25] + '...'
             lbl_cell_info.set_text(f"R{row_idx+1}:{col} = {val_disp}")
+            if state['last_result_df'] is not None:
+                _update_standalone_aggregations(col, state['last_result_df'])
 
         def _render_standalone_grid(data_df):
             grid_box.clear()
+            state['last_result_df'] = data_df
             with grid_box:
                 if data_df is None or len(data_df) == 0:
                     ui.label('No data returned by query.').classes('text-sm text-gray-400 p-4')
                     return
+
+                col_defs = []
+                for col in data_df.columns:
+                    dt = str(data_df.schema.get(col, '')).lower()
+                    is_numeric = any(n in dt for n in ('int', 'float', 'decimal', 'numeric'))
+                    is_date = any(d in dt for d in ('date', 'time'))
+                    c_def = {
+                        'field': col,
+                        'headerName': col,
+                        'sortable': True,
+                        'filter': 'agNumberColumnFilter' if is_numeric else ('agDateColumnFilter' if is_date else 'agTextColumnFilter'),
+                        'floatingFilter': True,
+                        'resizable': True,
+                        'minWidth': 110,
+                    }
+                    if is_numeric:
+                        c_def['type'] = 'numericColumn'
+                    if col in state['pinned_columns']:
+                        c_def['pinned'] = state['pinned_columns'][col]
+                    col_defs.append(c_def)
+
                 options = {
                     'suppressContextMenu': True,
                     'defaultColDef': {
@@ -3116,6 +3306,7 @@ def sheet_view(table_name: str):
                         'resizable': True,
                         'minWidth': 110,
                     },
+                    'columnDefs': col_defs,
                     'rowSelection': 'single',
                     'enableCellTextSelection': True,
                     'pagination': True,
@@ -3143,8 +3334,7 @@ def sheet_view(table_name: str):
                     with ui.column().classes('w-full gap-0.5 py-1'):
                         def _st_filter():
                             col, val = state['active_cell_col'], state['active_cell_val']
-                            if not col:
-                                return
+                            if not col: return
                             if val is None:
                                 where = f'"{col}" IS NULL'
                             elif isinstance(val, (int, float)):
@@ -3158,8 +3348,7 @@ def sheet_view(table_name: str):
 
                         def _st_exclude():
                             col, val = state['active_cell_col'], state['active_cell_val']
-                            if not col:
-                                return
+                            if not col: return
                             if val is None:
                                 where = f'"{col}" IS NOT NULL'
                             elif isinstance(val, (int, float)):
@@ -3183,6 +3372,47 @@ def sheet_view(table_name: str):
                             txt_formula.value = f'SELECT * FROM {table_name} LIMIT 1000;'
                             _run_standalone_query()
                         ui.menu_item('↺ Clear Filter & Show All', on_click=_st_reset).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+                    ui.separator().classes('my-0.5')
+
+                    # Group 3: Column Projection, Pinning & Auto-Fit
+                    with ui.column().classes('w-full gap-0.5 py-1'):
+                        def _st_pin(side):
+                            col = state['active_cell_col']
+                            if not col:
+                                ui.notify('Click a cell in the column to pin first', type='warning')
+                                return
+                            state['pinned_columns'][col] = side
+                            _render_standalone_grid(state['last_result_df'])
+                            ui.notify(f"Pinned column '{col}' to {side}", type='info')
+
+                        def _st_unpin():
+                            col = state['active_cell_col']
+                            if not col:
+                                ui.notify('Click a cell in the column to unpin first', type='warning')
+                                return
+                            if col in state['pinned_columns']:
+                                del state['pinned_columns'][col]
+                                _render_standalone_grid(state['last_result_df'])
+                                ui.notify(f"Unpinned column '{col}'", type='info')
+
+                        def _st_autofit():
+                            try:
+                                ui.run_javascript("""
+                                    document.querySelectorAll('.ag-root').forEach(el => {
+                                        const api = el.__agGrid?.gridOptions?.api;
+                                        if (api) { api.autoSizeAllColumns(); }
+                                    });
+                                """)
+                                ui.notify('Auto-fitted columns to content width', type='positive')
+                            except Exception as ex:
+                                ui.notify(f"Auto-fit error: {ex}", type='warning')
+
+                        ui.menu_item('⚙️ Columns & Projection Manager', on_click=dlg_columns.open).classes('text-xs text-indigo-400 font-semibold hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📌 Pin Column Left', on_click=lambda: _st_pin('left')).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📌 Pin Column Right', on_click=lambda: _st_pin('right')).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('🔓 Unpin Column', on_click=_st_unpin).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                        ui.menu_item('↔️ Auto-Fit Columns', on_click=_st_autofit).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
 
                 grid = ui.aggrid.from_polars(data_df, options=options)
                 grid.classes('w-full h-full ag-theme-quartz-dark')

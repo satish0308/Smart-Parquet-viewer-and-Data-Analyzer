@@ -287,3 +287,36 @@ def test_custom_table_alias_and_rename():
     assert dupe_result is False
     assert "budget_q1" in app.datasets
 
+
+def test_column_selection_drawer_none_and_text():
+    """Verify drawer bulk actions: All, None, Numeric, Text work without error."""
+    app = DataStudioApp()
+    app.start()
+
+    app.load_dataset_file("sample_data/budget.xlsx")
+    tbl = next(k for k, d in app.datasets.items() if d['format'] == 'Excel')
+    app.set_active_dataset(tbl)
+
+    # Initially all 5 columns selected
+    assert len(app.selected_columns) == 5
+
+    # 1. Test None (Deselect all) - previously threw AttributeError: 'tuple' object has no attribute 'value'
+    app._deselect_all_columns()
+    assert len(app.selected_columns) == 0
+    for chk in app.col_checkboxes.values():
+        assert chk.value is False
+
+    # 2. Test All (Select all)
+    app._select_all_columns()
+    assert len(app.selected_columns) == 5
+    for chk in app.col_checkboxes.values():
+        assert chk.value is True
+
+    # 3. Test Numeric
+    app._select_numeric_columns()
+    assert app.selected_columns == {"Budget_USD", "Actual_USD", "Headcount"}
+
+    # 4. Test Text
+    app._select_text_columns()
+    assert app.selected_columns == {"Department", "Quarter"}
+
