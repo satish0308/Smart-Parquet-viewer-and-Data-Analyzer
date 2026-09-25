@@ -1,0 +1,2707 @@
+"""Data Studio Pro - Multi-Page High-Performance Analytics Engine.
+
+Modern multi-page architecture with persistent sidebar navigation,
+supporting both Parquet and CSV files with Polars, DuckDB, and zero-copy Apache Arrow.
+"""
+
+import asyncio
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Optional
+
+from nicegui import app, ui
+import polars as pl
+
+from config import config
+from core.engine import ParquetEngine, FileMetadata
+from core.query import SQLQueryEngine
+from core.profiler import ColumnProfiler
+from core.viz import ChartDataBuilder
+from core.export import ExportService
+from services.file_service import FileService
+from services.session import SessionState
+from ui.styles import STYLES
+
+
+SAMPLE_PARQUET_PATH = "/mnt/c/Users/satish.hiremath/Desktop/OneDrive - o9 Solutions/Desktop/backup_wsl_ubuntu/myclaude/allfilesho/parquet-explorer/item_master.parquet"
+SAMPLE_DIR_PATH = "/mnt/c/Users/satish.hiremath/Desktop/OneDrive - o9 Solutions/Desktop/backup_wsl_ubuntu/myclaude/allfilesho/parquet-explorer-fast/sample_data"
+
+# Global Dataset Registry shared across studio tabs and pop-out window routes
+GLOBAL_DATASETS: dict[str, dict] = {}
+
+
+def sanitize_table_name(name_or_filename: str) -> str:
+    """Create a safe SQL identifier from a filename or user-provided alias."""
+    raw = str(name_or_filename).strip()
+    for ext in ('.snappy.parquet', '.parquet', '.csv.gz', '.csv', '.tsv', '.xlsx', '.xls', '.pq'):
+        if raw.lower().endswith(ext):
+            raw = raw[:-len(ext)]
+            break
+    # Strip trailing long hex/uuid hashes (16+ chars) often appended by enterprise export systems
+    raw = re.sub(r'[_.-]?[0-9a-fA-F]{16,}', '', raw)
+    clean = re.sub(r'[^a-zA-Z0-9_]', '_', raw).strip('_').lower()
+    if not clean or clean[0].isdigit():
+        clean = f"tbl_{clean}"
+    return clean
+
+
+def normalize_file_path(raw_path: str) -> str:
+    r"""Normalize file path supporting WSL Windows drive paths (e.g. C:\... -> /mnt/c/...)."""
+    if not raw_path:
+        return raw_path
+    clean = str(raw_path).strip().strip('"').strip("'")
+    # Check for Windows drive letter e.g. C:\ or C:/ or c:\
+    if len(clean) >= 2 and clean[1] == ':' and clean[0].isalpha():
+        drive = clean[0].lower()
+        rest = clean[2:].replace('\\', '/').lstrip('/')
+        clean = f"/mnt/{drive}/{rest}"
+    return clean
+
+
+class DataStudioApp:
+    """Production-grade Multi-Page Data Studio application supporting Parquet, CSV & Excel."""
+
+    def __init__(self):
+        self.session = SessionState()
+        self.perf_start_time = 0
+        self.dark_mode = None
+        self.current_page = "catalog"  # active page route
+        self._upload_lock = asyncio.Lock()
+        self._is_updating_dataset = False
+
+        # Multi-File Dataset Registry
+        # key: table_name -> {table_name, file_name, file_path, format, metadata, df, size_str, rows, cols}
+        self.datasets: dict[str, dict] = GLOBAL_DATASETS
+        self.active_table: Optional[str] = next(iter(self.datasets.keys())) if self.datasets else None
+
+        # Sidebar & Navigation refs
+        self.left_drawer = None
+        self.nav_items: dict[str, ui.element] = {}
+        self.lbl_page_title = None
+
+        # Top Header Bar refs
+        self.lbl_status = None
+        self.status_indicator = None
+        self.cmb_active_dataset_select = None
+        self.lbl_header_rows = None
+        self.lbl_header_cols = None
+        self.lbl_header_size = None
+
+        # Excel++ Studio & Data Explorer refs
+        self.grid_explorer = None
+        self.container_grid_box = None
+        self.container_workbook_tabs = None
+        self.txt_formula_bar = None
+        self.badge_formula_rows = None
+        self.badge_formula_latency = None
+        self.lbl_selected_cell_info = None
+        self.right_drawer = None
+        self.container_drawer_columns = None
+        self.txt_column_search = None
+        self.lbl_drawer_col_count = None
+        self.btn_gear_columns = None
+        self.btn_compact_toggle = None
+
+        # Selection & projection state
+        self.active_cell_value = None
+        self.active_cell_col = None
+        self.active_row_data: Optional[dict] = None
+        self.active_row_index: int = 0
+        self.selected_columns: set[str] = set()
+        self.col_checkboxes: dict[str, ui.checkbox] = {}
+        self.compact_mode: bool = False
+        self.ctx_menu = None
+        self.lbl_ctx_cell_info = None
+
+        # Page Containers
+        self.pages: dict[str, ui.column] = {}
+
+        # Data Catalog Page refs
+        self.multi_uploader = None
+        self.txt_upload_table_name = None
+        self.container_dataset_cards = None
+        self.txt_scan_path = None
+        self.txt_scan_alias = None
+        self.lbl_catalog_count = None
+
+        # Data Explorer Page refs (legacy)
+        self.datatable = None
+        self.cmb_view_mode = None
+        self.num_preview_rows = None
+        self.txt_data_search = None
+        self.lbl_explorer_dataset = None
+
+        # SQL Studio Page refs
+        self.txt_sql_query = None
+        self.badge_sql_rows = None
+        self.badge_sql_time = None
+        self.datatable_sql = None
+        self.container_sql_tables_bar = None
+
+        # Profiler Page refs
+        self.cmb_profiler_col = None
+        self.container_profiler_results = None
+
+        # Visualizations Page refs
+        self.cmb_chart_type = None
+        self.cmb_chart_x = None
+        self.cmb_chart_y = None
+        self.chart_container = None
+
+        # Schema Page refs
+        self.table_schema = None
+
+        # Row Groups Page refs
+        self.container_row_groups = None
+
+        # Export Page refs
+        self.lbl_export_status = None
+
+        # Telemetry & Logs refs
+        self.lbl_perf_total = None
+        self.lbl_perf_entries = None
+        self.txt_perf_log = None
+
+    @property
+    def current_df(self) -> Optional[pl.DataFrame]:
+        """Get dataframe of current active dataset."""
+        if self.active_table and self.active_table in self.datasets:
+            return self.datasets[self.active_table]['df']
+        return None
+
+    @property
+    def current_metadata(self) -> Optional[FileMetadata]:
+        """Get metadata of current active dataset."""
+        if self.active_table and self.active_table in self.datasets:
+            return self.datasets[self.active_table]['metadata']
+        return None
+
+    def start(self):
+        """Build and start the application layout."""
+        self.perf_start_time = time.perf_counter()
+
+        # Theme colors
+        ui.colors(
+            primary='#6366f1',
+            secondary='#8b5cf6',
+            accent='#06b6d4',
+            dark='#0b0f19',
+            positive='#10b981',
+            negative='#f43f5e',
+            info='#3b82f6',
+            warning='#f59e0b',
+        )
+
+        # Inject modern Google Font and CSS styles
+        ui.add_head_html(STYLES)
+
+        # Dark mode by default
+        self.dark_mode = ui.dark_mode(value=True)
+
+        # Multi-page layout: Left Drawer + Right Drawer + Header + Main Page Body
+        self._render_sidebar()
+        self._render_right_drawer()
+        self._render_top_header()
+        self._render_page_containers()
+
+        self.navigate_to("catalog")
+        self._update_status('Ready', 'positive')
+
+    # ==========================================
+    # LEFT PERSISTENT NAVIGATION SIDEBAR
+    # ==========================================
+    def _render_sidebar(self):
+        """Render modern persistent navigation sidebar."""
+        with ui.left_drawer(value=True).classes('p-4 flex flex-col justify-between modern-card shadow-xl') as drawer:
+            self.left_drawer = drawer
+
+            # Top: Branding
+            with ui.column().classes('w-full gap-5'):
+                with ui.row().classes('items-center gap-3 px-2 py-1'):
+                    with ui.element('div').classes('w-10 h-10 rounded-xl brand-gradient flex items-center justify-center shadow-lg'):
+                        ui.icon('dataset', size='22px').classes('text-white')
+                    with ui.column().classes('gap-0'):
+                        with ui.row().classes('items-center gap-1.5'):
+                            ui.label('Data Studio').classes('text-base font-extrabold tracking-tight')
+                            ui.badge('PRO', color='primary').props('rounded outline').classes('text-[10px] font-bold')
+                        ui.label('Parquet & CSV Engine').classes('text-[11px] text-gray-400')
+
+                ui.separator().classes('my-1')
+
+                # Navigation Menu Items
+                with ui.column().classes('w-full gap-0.5'):
+                    self._create_nav_item("catalog", "Data Catalog", "inventory_2", "Import & manage datasets")
+                    self._create_nav_item("explorer", "Data Explorer", "table_chart", "Virtual table preview & search")
+                    self._create_nav_item("sql", "SQL Studio", "terminal", "DuckDB cross-table joins")
+                    self._create_nav_item("visualize", "Visualizations", "insights", "Interactive Plotly charts")
+                    self._create_nav_item("profiler", "Column Profiler", "bar_chart", "SIMD statistics & distributions")
+                    self._create_nav_item("schema", "Schema & Types", "account_tree", "Arrow & Polars data types")
+                    self._create_nav_item("row_groups", "Row Groups", "layers", "Physical storage & compression")
+                    self._create_nav_item("export", "Export Center", "file_download", "Multi-format data export")
+                    self._create_nav_item("telemetry", "Telemetry & Logs", "speed", "Performance metrics")
+
+            # Bottom: System Info
+            with ui.column().classes('w-full gap-2 px-2 py-2 border-t border-gray-200 dark:border-gray-800'):
+                with ui.row().classes('w-full items-center justify-between text-xs text-gray-400'):
+                    ui.label('DuckDB + Polars')
+                    ui.badge('v2.5 FAST', color='emerald').props('rounded outline').classes('text-[10px]')
+
+    # ==========================================
+    # RIGHT COLUMN PROJECTION DRAWER
+    # ==========================================
+    def _render_right_drawer(self):
+        """Right slideout drawer for column visibility & projection."""
+        with ui.right_drawer(value=False).classes('p-4 modern-card shadow-2xl flex flex-col gap-3 w-80 md:w-96') as drawer:
+            self.right_drawer = drawer
+
+            # Drawer Header
+            with ui.row().classes('w-full items-center justify-between pb-2 border-b border-gray-200 dark:border-gray-800'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.icon('view_column', size='20px').classes('text-indigo-500')
+                    ui.label('Columns & Projection').classes('font-bold text-sm')
+                    self.lbl_drawer_col_count = ui.badge('0/0', color='indigo').props('rounded outline').classes('text-[10px]')
+
+                ui.button(icon='close', on_click=lambda: self.right_drawer.close()).props('dense flat round text-gray-400')
+
+            # Search columns input
+            self.txt_column_search = ui.input(
+                placeholder='Search columns...',
+                on_change=lambda _: self._update_drawer_column_list()
+            ).props('dense outlined rounded clearable').classes('w-full text-xs')
+
+            # Bulk Actions
+            with ui.row().classes('w-full items-center justify-between text-xs'):
+                with ui.row().classes('items-center gap-1'):
+                    ui.button('All', on_click=self._select_all_columns).props('dense flat outline rounded text-[10px]')
+                    ui.button('None', on_click=self._deselect_all_columns).props('dense flat outline rounded text-[10px]')
+                    ui.button('Numeric', on_click=self._select_numeric_columns).props('dense flat outline rounded text-[10px]')
+
+                ui.button('Apply', icon='check', on_click=self._apply_columns_to_formula).classes('modern-btn-primary text-[10px] px-2 py-0.5')
+
+            # Scrollable column checkboxes container
+            self.container_drawer_columns = ui.column().classes('w-full flex-1 overflow-y-auto gap-1 pr-1')
+            self._update_drawer_column_list()
+
+    def _update_drawer_column_list(self):
+        """Populate column checkboxes in right drawer based on active dataset."""
+        if not self.container_drawer_columns:
+            return
+        self.container_drawer_columns.clear()
+        self.col_checkboxes.clear()
+
+        df = self.current_df
+        if df is None:
+            if self.lbl_drawer_col_count:
+                self.lbl_drawer_col_count.set_text("0/0")
+            with self.container_drawer_columns:
+                ui.label("No active dataset loaded.").classes("text-xs text-gray-400 p-2")
+            return
+
+        all_cols = list(df.columns)
+        search_term = (self.txt_column_search.value or "").strip().lower() if self.txt_column_search else ""
+
+        # Initialize selected_columns if empty
+        if not self.selected_columns:
+            self.selected_columns = set(all_cols)
+
+        # Update counter badge
+        if self.lbl_drawer_col_count:
+            selected_in_dataset = len(self.selected_columns.intersection(all_cols))
+            self.lbl_drawer_col_count.set_text(f"{selected_in_dataset}/{len(all_cols)}")
+
+        # Schema types mapping
+        dtypes = {name: str(dtype) for name, dtype in zip(df.columns, df.dtypes)}
+
+        with self.container_drawer_columns:
+            for col in all_cols:
+                if search_term and search_term not in col.lower():
+                    continue
+
+                col_type = dtypes.get(col, '')
+                is_num = any(t in col_type.lower() for t in ('int', 'float', 'decimal', 'numeric'))
+                badge_color = 'emerald' if is_num else ('purple' if 'date' in col_type.lower() or 'time' in col_type.lower() else 'indigo')
+
+                with ui.row().classes('w-full items-center justify-between py-1 px-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors'):
+                    chk = ui.checkbox(
+                        col,
+                        value=(col in self.selected_columns),
+                        on_change=lambda e, c=col: self._on_column_checkbox_change(c, e.value)
+                    ).props('dense size="xs"').classes('text-xs flex-1 truncate font-mono')
+                    self.col_checkboxes[col] = chk
+
+                    ui.badge(col_type, color=badge_color).props('rounded outline').classes('text-[9px] px-1 py-0 ml-1')
+
+    def _on_column_checkbox_change(self, col: str, is_checked: bool):
+        """Update selected columns set when a checkbox is toggled."""
+        if is_checked:
+            self.selected_columns.add(col)
+        else:
+            self.selected_columns.discard(col)
+
+        df = self.current_df
+        if df is not None and self.lbl_drawer_col_count:
+            all_cols = list(df.columns)
+            selected_in_dataset = len(self.selected_columns.intersection(all_cols))
+            self.lbl_drawer_col_count.set_text(f"{selected_in_dataset}/{len(all_cols)}")
+
+    def _select_all_columns(self):
+        """Select all columns of current dataset."""
+        df = self.current_df
+        if df is None:
+            return
+        self.selected_columns = set(df.columns)
+        for col, chk in self.col_checkboxes.items():
+            chk.value = True
+        if self.lbl_drawer_col_count:
+            self.lbl_drawer_col_count.set_text(f"{len(df.columns)}/{len(df.columns)}")
+
+    def _deselect_all_columns(self):
+        """Deselect all columns."""
+        self.selected_columns.clear()
+        for chk in self.col_checkboxes.items():
+            chk.value = False
+        df = self.current_df
+        if df is not None and self.lbl_drawer_col_count:
+            self.lbl_drawer_col_count.set_text(f"0/{len(df.columns)}")
+
+    def _select_numeric_columns(self):
+        """Select only numeric columns."""
+        df = self.current_df
+        if df is None:
+            return
+        numeric_cols = set()
+        for col, dtype in zip(df.columns, df.dtypes):
+            dt_str = str(dtype).lower()
+            if any(t in dt_str for t in ('int', 'float', 'decimal', 'numeric')):
+                numeric_cols.add(col)
+
+        self.selected_columns = numeric_cols
+        for col, chk in self.col_checkboxes.items():
+            chk.value = (col in numeric_cols)
+
+        if self.lbl_drawer_col_count:
+            self.lbl_drawer_col_count.set_text(f"{len(numeric_cols)}/{len(df.columns)}")
+
+    def _apply_columns_to_formula(self):
+        """Convert selected columns from drawer into SQL SELECT statement in top formula bar and execute."""
+        if not self.active_table or self.current_df is None:
+            ui.notify('No active dataset to project columns', type='warning')
+            return
+
+        df = self.current_df
+        all_cols = list(df.columns)
+        active_selected = [c for c in all_cols if c in self.selected_columns]
+
+        if not active_selected:
+            ui.notify('Please select at least one column', type='warning')
+            return
+
+        if len(active_selected) == len(all_cols):
+            col_sql = "*"
+        else:
+            col_sql = ", ".join([f'"{c}"' for c in active_selected])
+
+        new_query = f"SELECT {col_sql} FROM {self.active_table} LIMIT 1000;"
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = new_query
+
+        self._run_formula_query()
+        ui.notify(f"Projected {len(active_selected)} columns into Formula query", type='info')
+
+
+    def _create_nav_item(self, page_id: str, label: str, icon_name: str, tooltip: str):
+        """Create a stylized sidebar navigation item."""
+        with ui.element('div').classes('nav-item') as item:
+            self.nav_items[page_id] = item
+            ui.icon(icon_name, size='20px')
+            ui.label(label).classes('flex-1')
+            item.on('click', lambda _, pid=page_id: self.navigate_to(pid))
+            with item:
+                ui.tooltip(tooltip)
+
+    def navigate_to(self, page_id: str):
+        """Switch active page container and update sidebar styling."""
+        self.current_page = page_id
+
+        # Update sidebar active classes
+        for pid, el in self.nav_items.items():
+            if pid == page_id:
+                el.classes(add='nav-item-active')
+            else:
+                el.classes(remove='nav-item-active')
+
+        # Update page visibility
+        for pid, container in self.pages.items():
+            if pid == page_id:
+                container.set_visibility(True)
+            else:
+                container.set_visibility(False)
+
+        # Update Breadcrumb / Title
+        titles = {
+            "catalog": "Data Catalog & Ingestion",
+            "explorer": "Data Explorer & Grid Preview",
+            "sql": "DuckDB SQL Studio (Cross-Table Joins)",
+            "visualize": "Visualizations & Plotly Studio",
+            "profiler": "Column Profiler & Distributions",
+            "schema": "Schema Inspector & Arrow Types",
+            "row_groups": "Row Groups & Physical Layout",
+            "export": "Export Center",
+            "telemetry": "Telemetry & Performance Logs",
+        }
+        if self.lbl_page_title:
+            self.lbl_page_title.set_text(titles.get(page_id, page_id.title()))
+
+    # ==========================================
+    # TOP HEADER BAR
+    # ==========================================
+    def _render_top_header(self):
+        """Render top application header bar with drawer toggle, breadcrumb, active table dropdown, and KPI stats."""
+        with ui.header().classes('p-3 px-5 modern-card flex items-center justify-between gap-4 border-b border-gray-200 dark:border-gray-800'):
+            # Left: Drawer toggle & Breadcrumb
+            with ui.row().classes('items-center gap-3'):
+                ui.button(icon='menu', on_click=lambda: self.left_drawer.toggle()).props('flat round dense').classes('text-gray-500')
+                self.lbl_page_title = ui.label('Data Catalog & Ingestion').classes('text-base font-bold tracking-tight')
+
+            # Middle: Active Dataset Switcher Dropdown
+            with ui.row().classes('items-center gap-2'):
+                ui.label('Active Focus:').classes('text-xs font-semibold text-gray-400 hidden sm:inline')
+                self.cmb_active_dataset_select = ui.select(
+                    [],
+                    on_change=lambda e: self.set_active_dataset(e.value) if e.value and e.value != self.active_table else None
+                ).props('dense outlined rounded').classes('w-64 text-xs font-medium')
+
+                # Header quick metrics
+                with ui.row().classes('items-center gap-1.5 hidden md:flex'):
+                    self.lbl_header_rows = ui.badge('0 rows', color='indigo').props('rounded outline').classes('text-xs font-bold font-mono')
+                    self.lbl_header_cols = ui.badge('0 cols', color='purple').props('rounded outline').classes('text-xs font-bold font-mono')
+                    self.lbl_header_size = ui.badge('0 B', color='emerald').props('rounded outline').classes('text-xs font-bold font-mono')
+
+            # Right: Demo pack button, Theme toggle, Status indicator
+            with ui.row().classes('items-center gap-2.5'):
+                # 1-Click Demo Pack
+                ui.button(
+                    'Load Demo Pack (Parquet + CSV)',
+                    icon='auto_awesome',
+                    on_click=self._load_sample_pack
+                ).props('flat dense').classes('brand-badge font-semibold text-xs')
+
+                # Status chip
+                with ui.element('div').classes('flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800'):
+                    self.status_indicator = ui.element('div').classes('w-2 h-2 rounded-full bg-emerald-500 animate-pulse')
+                    self.lbl_status = ui.label('Ready').classes('text-xs font-bold text-emerald-600 dark:text-emerald-400')
+
+                # Theme toggle
+                with ui.button(icon='dark_mode', on_click=self._toggle_theme).props('flat round dense').classes('text-gray-500'):
+                    ui.tooltip('Toggle Dark / Light Mode')
+
+    def _toggle_theme(self):
+        """Toggle dark mode."""
+        self.dark_mode.value = not self.dark_mode.value
+        ui.notify('Theme switched', type='info')
+
+    # ==========================================
+    # PAGE CONTAINERS (MULTI-PAGE SPA)
+    # ==========================================
+    def _render_page_containers(self):
+        """Render distinct page views, showing only the active page."""
+        with ui.column().classes('w-full min-h-[calc(100vh-100px)] p-4 md:p-6 gap-5 max-w-[1700px] mx-auto'):
+            # PAGE 1: DATA CATALOG & INGESTION
+            self.pages['catalog'] = ui.column().classes('w-full gap-5')
+            with self.pages['catalog']:
+                self._render_catalog_page()
+
+            # PAGE 2: DATA EXPLORER & PREVIEW
+            self.pages['explorer'] = ui.column().classes('w-full gap-5')
+            with self.pages['explorer']:
+                self._render_explorer_page()
+
+            # PAGE 3: DUCKDB SQL STUDIO
+            self.pages['sql'] = ui.column().classes('w-full gap-5')
+            with self.pages['sql']:
+                self._render_sql_page()
+
+            # PAGE 4: VISUALIZATIONS (PLOTLY)
+            self.pages['visualize'] = ui.column().classes('w-full gap-5')
+            with self.pages['visualize']:
+                self._render_visualize_page()
+
+            # PAGE 5: COLUMN PROFILER
+            self.pages['profiler'] = ui.column().classes('w-full gap-5')
+            with self.pages['profiler']:
+                self._render_profiler_page()
+
+            # PAGE 6: SCHEMA & TYPES
+            self.pages['schema'] = ui.column().classes('w-full gap-5')
+            with self.pages['schema']:
+                self._render_schema_page()
+
+            # PAGE 7: ROW GROUPS / CHUNKS
+            self.pages['row_groups'] = ui.column().classes('w-full gap-5')
+            with self.pages['row_groups']:
+                self._render_row_groups_page()
+
+            # PAGE 8: EXPORT CENTER
+            self.pages['export'] = ui.column().classes('w-full gap-5')
+            with self.pages['export']:
+                self._render_export_page()
+
+            # PAGE 9: TELEMETRY & LOGS
+            self.pages['telemetry'] = ui.column().classes('w-full gap-5')
+            with self.pages['telemetry']:
+                self._render_telemetry_page()
+
+    # ==========================================
+    # PAGE 1: DATA CATALOG & INGESTION
+    # ==========================================
+    def _render_catalog_page(self):
+        """Dedicated Data Catalog page with controlled staging upload & dataset management."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Data Ingestion & Staging Center').classes('text-lg font-bold')
+                    ui.label('Select or drop files to stage them, then click "Upload & Process" to ingest into Polars and DuckDB').classes('text-xs text-gray-500')
+
+                with ui.row().classes('items-center gap-2'):
+                    ui.button('Clear All Datasets', icon='delete_sweep', on_click=self._clear_all_datasets).props('flat dense text-rose-500').classes('text-xs font-semibold')
+
+            # Staging Dropzone + Path Input Card
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-4'):
+                with ui.row().classes('w-full gap-4 items-stretch flex-wrap md:flex-nowrap'):
+                    # Left: Controlled Multi-File Uploader (auto_upload=False)
+                    with ui.column().classes('flex-1 min-w-[320px] gap-3'):
+                        ui.label('STEP 1: SELECT OR DROP PARQUET, CSV & EXCEL FILES').classes('text-[11px] font-bold text-gray-400 tracking-wider')
+                        self.multi_uploader = ui.upload(
+                            label='Click to browse or drop .parquet / .csv / .xlsx files here (supports multi-selection)',
+                            multiple=True,
+                            auto_upload=False,  # NO automatic upload on selection!
+                            on_multi_upload=self._handle_multi_upload,
+                            max_files=30
+                        ).props('dense outlined flat rounded').classes('w-full')
+                        self.multi_uploader.on('added', self._on_upload_files_added)
+
+                        # Step 2: Meaningful Table Name / Alias Input
+                        with ui.card().classes('w-full p-3 bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 rounded-xl gap-1.5 shadow-sm'):
+                            with ui.row().classes('w-full items-center justify-between'):
+                                ui.label('STEP 2: TABLE NAME / ALIAS (RECOMMENDED)').classes('text-[11px] font-bold text-indigo-600 dark:text-indigo-400 tracking-wider')
+                                ui.badge('CUSTOMIZABLE', color='indigo').props('rounded text-[9px] font-bold')
+
+                            self.txt_upload_table_name = ui.input(
+                                placeholder='Type meaningful table name (e.g. sales, fact_download, budget)...'
+                            ).props('dense outlined rounded clearable bg-white dark:bg-gray-900').classes('w-full text-xs font-mono')
+                            ui.label('💡 Name this table here so tabs, SQL queries, and views use this clean name instead of raw system file hashes.').classes('text-[11px] text-gray-500 dark:text-gray-400')
+
+                        # Explicit Upload Button
+                        with ui.row().classes('w-full items-center justify-between mt-1'):
+                            ui.button(
+                                '🚀 Upload & Open in Excel Studio',
+                                icon='cloud_upload',
+                                on_click=self._trigger_upload_and_process
+                            ).classes('modern-btn-primary text-xs font-bold px-4 py-2')
+
+                            ui.button(
+                                'Clear Staged',
+                                icon='clear_all',
+                                on_click=self._clear_staged_upload
+                            ).props('flat dense text-gray-500').classes('text-xs')
+
+                    # Right: Local Directory / Path Scanner
+                    with ui.column().classes('w-full md:w-[440px] gap-2 justify-between'):
+                        ui.label('OR IMPORT FROM LOCAL FILE / FOLDER').classes('text-[11px] font-bold text-gray-400 tracking-wider')
+                        with ui.card().classes('w-full p-3 modern-card gap-2.5 h-full justify-center'):
+                            with ui.row().classes('w-full items-center gap-2'):
+                                self.txt_scan_path = ui.input(
+                                    placeholder='Path to file or directory (e.g. /path/to/folder)...'
+                                ).props('dense outlined rounded').classes('flex-1 text-xs')
+                                self.txt_scan_alias = ui.input(
+                                    placeholder='Alias (opt)...'
+                                ).props('dense outlined rounded clearable').classes('w-28 text-xs font-mono')
+
+                            with ui.row().classes('w-full items-center justify-between'):
+                                ui.button('Scan & Import', icon='folder_open', on_click=self._scan_and_load_path).classes('modern-btn-primary text-xs font-bold px-3 py-1.5')
+                                ui.label('💡 Auto-scans .parquet, .csv, and .xlsx').classes('text-[11px] text-gray-400')
+
+                            ui.label('⚡ Instant zero-copy loading for huge files (GBs / 100M+ rows). Supports Windows (C:\\...) and Linux paths.').classes('text-[10px] text-amber-500/90 font-medium leading-tight')
+
+            # Active Datasets Gallery
+            with ui.column().classes('w-full gap-3 mt-2'):
+                with ui.row().classes('w-full items-center justify-between'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.label('ACTIVE DATASETS IN MEMORY & DUCKDB').classes('text-[11px] font-bold text-gray-400 tracking-wider')
+                        self.lbl_catalog_count = ui.badge('0 datasets', color='indigo').props('rounded').classes('text-[10px] font-bold')
+
+                    ui.label('Click any dataset to switch focus, or remove unneeded tables.').classes('text-xs text-gray-400')
+
+                # Container for cards
+                self.container_dataset_cards = ui.element('div').classes('w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5')
+                self._render_cards_contents()
+
+    def _trigger_upload_and_process(self):
+        """Explicit action triggered by user to upload and process staged files."""
+        if self.multi_uploader:
+            self._update_status('Processing uploaded files...', 'warning')
+            self.multi_uploader.run_method('upload')
+            ui.notify('Processing selected files...', type='info')
+
+    def _on_upload_files_added(self, e):
+        """Auto-populate clean suggested table name when user drops/stages a file."""
+        try:
+            files = getattr(e, 'args', None) or []
+            if files and isinstance(files, list):
+                first = files[0]
+                fname = first.get('name') if isinstance(first, dict) else str(first)
+                if fname and self.txt_upload_table_name:
+                    suggested = sanitize_table_name(fname)
+                    self.txt_upload_table_name.value = suggested
+        except Exception as ex:
+            print(f"Error suggesting upload name: {ex}")
+
+    def _clear_staged_upload(self):
+        """Clear both staged uploader and custom table name input."""
+        if self.multi_uploader:
+            try:
+                self.multi_uploader.run_method('reset')
+            except Exception:
+                pass
+        if self.txt_upload_table_name:
+            self.txt_upload_table_name.value = ''
+
+    def _render_cards_contents(self):
+        """Render dataset gallery cards (single canonical view, deduplicated)."""
+        if not self.container_dataset_cards:
+            return
+
+        self.container_dataset_cards.clear()
+
+        count = len(self.datasets)
+        if self.lbl_catalog_count:
+            self.lbl_catalog_count.set_text(f"{count} dataset{'s' if count != 1 else ''}")
+
+        # Update active dropdown options
+        opts = {tbl: f"[{d['format']}] {d.get('display_name') or tbl} ({d['rows']:,} rows)" for tbl, d in self.datasets.items()}
+        if self.cmb_active_dataset_select:
+            self.cmb_active_dataset_select.set_options(opts)
+            if self.active_table and self.active_table in self.datasets:
+                if self.cmb_active_dataset_select.value != self.active_table:
+                    self.cmb_active_dataset_select.value = self.active_table
+
+        if not self.datasets:
+            with self.container_dataset_cards:
+                with ui.element('div').classes('col-span-full p-8 text-center modern-card'):
+                    ui.icon('inventory_2', size='40px').classes('text-gray-300 dark:text-gray-600 mb-2')
+                    ui.label('No datasets loaded in memory yet').classes('text-base font-bold text-gray-500')
+                    ui.label('Select files above and click "Upload & Process", or click "Load Demo Pack".').classes('text-xs text-gray-400 mt-1')
+            return
+
+        with self.container_dataset_cards:
+            for tbl_name, d in self.datasets.items():
+                is_active = (tbl_name == self.active_table)
+                card_cls = 'dataset-item dataset-item-active' if is_active else 'dataset-item'
+                is_csv = (d['format'] == 'CSV')
+                is_excel = (d['format'] == 'Excel')
+                badge_fmt_cls = 'badge-excel' if is_excel else ('badge-csv' if is_csv else 'badge-parquet')
+
+                with ui.element('div').classes(f"{card_cls} flex flex-col justify-between gap-3 min-w-0 overflow-hidden"):
+                    # Card Header
+                    with ui.row().classes('w-full items-center justify-between min-w-0'):
+                        with ui.row().classes('items-center gap-1.5 overflow-hidden flex-1 min-w-0 mr-1'):
+                            ui.badge(d['format']).props('rounded').classes(f"{badge_fmt_cls} text-[10px] font-extrabold flex-shrink-0")
+                            display_title = d.get('display_name') or tbl_name
+                            ui.label(display_title).classes('font-bold text-xs truncate flex-1 min-w-0')
+                            with ui.tooltip():
+                                ui.label(f"Display Name: {display_title}")
+                                ui.label(f"SQL Table: {tbl_name}")
+                                ui.label(f"Original File: {d['file_name']}")
+
+                        if is_active:
+                            ui.badge('ACTIVE', color='emerald').props('rounded font-bold').classes('text-[10px] flex-shrink-0')
+                        else:
+                            ui.button(
+                                'Activate',
+                                on_click=lambda t=tbl_name: self.set_active_dataset(t)
+                            ).props('dense flat outline rounded').classes('text-[10px] font-semibold text-indigo-500 flex-shrink-0')
+
+                    # Card Middle: Dedicated SQL Table Identifier Box with Word Wrapping!
+                    with ui.element('div').classes('w-full p-2.5 rounded-xl bg-gray-50/90 dark:bg-gray-900/80 border border-gray-200/70 dark:border-gray-800 flex flex-col gap-1 min-w-0 overflow-hidden'):
+                        with ui.row().classes('w-full items-center justify-between text-[10px] text-gray-400 font-semibold'):
+                            with ui.row().classes('items-center gap-1'):
+                                ui.icon('table_chart', size='12px').classes('text-indigo-500')
+                                ui.label('SQL TABLE')
+                            ui.label(d['size_str']).classes('font-mono text-gray-500')
+
+                        with ui.row().classes('w-full items-center justify-between gap-1 min-w-0'):
+                            ui.label(tbl_name).classes('font-mono text-xs font-bold text-indigo-600 dark:text-indigo-400 break-all select-all flex-1')
+                            with ui.button(icon='drive_file_rename_outline', on_click=lambda _, t=tbl_name: self.open_rename_dialog(t)).props('flat round dense size="xs"').classes('text-indigo-400 hover:text-indigo-600 flex-shrink-0'):
+                                ui.tooltip(f"Rename SQL Table / Set Custom Alias (currently '{tbl_name}')")
+
+                    # Card Bottom: Rows, Rename, and Remove buttons
+                    with ui.row().classes('w-full items-center justify-between pt-1.5 border-t border-gray-100 dark:border-gray-800 text-xs'):
+                        with ui.row().classes('items-center gap-1 text-xs text-gray-500'):
+                            ui.label(f"{d['rows']:,} rows").classes('font-semibold text-indigo-600 dark:text-indigo-400')
+                            ui.label('•')
+                            ui.label(f"{d['cols']} cols")
+
+                        with ui.row().classes('items-center gap-0.5'):
+                            with ui.button(icon='drive_file_rename_outline', on_click=lambda _, t=tbl_name: self.open_rename_dialog(t)).props('flat round dense size="xs" text-indigo-400'):
+                                ui.tooltip('Rename / Alias Table')
+                            # Safe removal (deferred timer prevents slot deletion errors)
+                            with ui.button(icon='delete_outline', on_click=lambda t=tbl_name: ui.timer(0.02, lambda: self.remove_dataset(t), once=True)).props('flat round dense size="xs" text-rose-400'):
+                                ui.tooltip('Remove Dataset')
+
+    # ==========================================
+    # FILE INGESTION LOGIC (DEDUPLICATED)
+    # ==========================================
+    async def _handle_multi_upload(self, e):
+        """Handle batch file uploads from staging uploader."""
+        async with self._upload_lock:
+            temp_dir = Path("/tmp/data_uploads")
+            temp_dir.mkdir(parents=True, exist_ok=True)
+
+            files = getattr(e, 'files', [])
+            if not files and hasattr(e, 'file'):
+                files = [e.file]
+
+            if not files:
+                return
+
+            self._update_status(f'Ingesting {len(files)} file(s)...', 'warning')
+            loaded_count = 0
+
+            custom_alias = None
+            if hasattr(self, 'txt_upload_table_name') and self.txt_upload_table_name and self.txt_upload_table_name.value:
+                custom_alias = self.txt_upload_table_name.value.strip()
+
+            for idx, f_item in enumerate(files):
+                filename = getattr(f_item, 'name', None) or getattr(f_item, 'filename', 'dataset')
+                dest_path = str(temp_dir / filename)
+                try:
+                    await f_item.save(dest_path)
+                    target_alias = None
+                    if custom_alias:
+                        target_alias = custom_alias if len(files) == 1 else f"{custom_alias}_{idx+1}"
+                    else:
+                        target_alias = sanitize_table_name(filename)
+                    self.load_dataset_file(dest_path, custom_table_name=target_alias)
+                    loaded_count += 1
+                except Exception as ex:
+                    print(f"Upload error for {filename}: {ex}")
+                    ui.notify(f"Error loading {filename}: {str(ex)}", type='negative')
+
+            if hasattr(self, 'txt_upload_table_name') and self.txt_upload_table_name:
+                self.txt_upload_table_name.value = ''
+
+            # Clean staged uploader queue after ingestion so staged files are cleared
+            try:
+                self.multi_uploader.run_method('reset')
+            except Exception:
+                pass
+
+            self._update_status('Ready', 'positive')
+            if loaded_count > 0:
+                ui.notify(f"Successfully imported {loaded_count} dataset(s) into memory & DuckDB!", type='positive')
+                # Navigate straight to Excel++ Studio so the user sees their meaningful table immediately!
+                self.navigate_to('explorer')
+
+    def _scan_and_load_path(self):
+        """Scan a path (either a single file or a folder of parquet/csv files)."""
+        raw_path = self.txt_scan_path.value
+        if not raw_path or not raw_path.strip():
+            ui.notify('Please provide a file or folder path', type='warning')
+            return
+
+        normalized = normalize_file_path(raw_path.strip())
+        p = Path(normalized)
+        if not p.exists():
+            ui.notify(f'Path does not exist: {raw_path}', type='negative')
+            return
+
+        valid_exts = ('.parquet', '.pq', '.snappy.parquet', '.csv', '.tsv', '.csv.gz', '.xlsx', '.xls')
+
+        custom_alias = None
+        if hasattr(self, 'txt_scan_alias') and self.txt_scan_alias and self.txt_scan_alias.value:
+            custom_alias = self.txt_scan_alias.value.strip()
+
+        if p.is_file():
+            if not p.name.lower().endswith(valid_exts):
+                ui.notify('Supported formats are .parquet, .csv, and .xlsx', type='warning')
+                return
+            self.load_dataset_file(str(p), custom_table_name=custom_alias)
+            if hasattr(self, 'txt_scan_alias') and self.txt_scan_alias:
+                self.txt_scan_alias.value = ''
+            ui.notify(f"Loaded '{p.name}'", type='positive')
+            self.navigate_to('explorer')
+        elif p.is_dir():
+            files = [
+                f for f in p.glob("*.*")
+                if f.name.lower().endswith(valid_exts)
+            ]
+            if not files:
+                ui.notify(f'No .parquet, .csv, or .xlsx files found in {p}', type='warning')
+                return
+
+            loaded_count = 0
+            for f in sorted(files):
+                try:
+                    self.load_dataset_file(str(f))
+                    loaded_count += 1
+                except Exception as ex:
+                    print(f"Error loading {f}: {ex}")
+
+            ui.notify(f"Imported {loaded_count} datasets from directory", type='positive')
+            if loaded_count > 0:
+                self.navigate_to('explorer')
+
+    def _load_sample_pack(self):
+        """One-click load the multi-file demo pack (Parquet + CSV)."""
+        paths_to_load = []
+        if os.path.exists(SAMPLE_PARQUET_PATH):
+            paths_to_load.append(SAMPLE_PARQUET_PATH)
+
+        sample_dir = Path(SAMPLE_DIR_PATH)
+        if sample_dir.exists():
+            paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.parquet"))])
+            paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.csv"))])
+
+        if not paths_to_load:
+            ui.notify('Sample datasets not found on disk', type='warning')
+            return
+
+        self._update_status('Loading demo datasets...', 'warning')
+        loaded = 0
+        for p in paths_to_load:
+            try:
+                self.load_dataset_file(p)
+                loaded += 1
+            except Exception as ex:
+                print(f"Error loading sample {p}: {ex}")
+
+        ui.notify(f"Loaded {loaded} demo datasets (Parquet + CSV)!", type='positive')
+        self._update_status('Ready', 'positive')
+
+    def load_dataset_file(self, file_path: str, custom_table_name: Optional[str] = None):
+        """Extract metadata, load data, register into DuckDB and Dataset registry (Parquet, CSV & Excel)."""
+        file_path = normalize_file_path(file_path)
+        file_path = str(Path(file_path).resolve())
+        fname = os.path.basename(file_path)
+        is_excel = fname.lower().endswith(('.xlsx', '.xls'))
+        is_csv = fname.lower().endswith(('.csv', '.tsv', '.csv.gz'))
+        fmt_name = "Excel" if is_excel else ("CSV" if is_csv else "Parquet")
+
+        # 1. Base table name and display name
+        if custom_table_name and custom_table_name.strip():
+            base_tbl = sanitize_table_name(custom_table_name.strip())
+            display_name = custom_table_name.strip()
+        else:
+            base_tbl = sanitize_table_name(fname)
+            display_name = base_tbl
+
+        # 2. Airtight Deduplication: Check if a dataset with this filename or path is already registered
+        existing_key = None
+        for k, d in self.datasets.items():
+            if d['file_name'].lower() == fname.lower() or d['file_path'] == file_path:
+                existing_key = k
+                break
+
+        if existing_key and not custom_table_name:
+            tbl_name = existing_key
+        else:
+            tbl_name = base_tbl
+            counter = 2
+            while (tbl_name in self.datasets and tbl_name != existing_key) or tbl_name == 'parquet_data':
+                tbl_name = f"{base_tbl}_{counter}"
+                counter += 1
+
+        # If re-aliasing an existing file with a new custom name
+        if existing_key and existing_key != tbl_name:
+            self.session.query_engine.unregister_table(existing_key)
+            self.datasets.pop(existing_key, None)
+            GLOBAL_DATASETS.pop(existing_key, None)
+
+        engine = ParquetEngine()
+        metadata = engine.extract_metadata(file_path)
+
+        # File size formatting (supporting GB, MB, KB, B)
+        sz = metadata.file_size_bytes
+        if sz >= 1024 * 1024 * 1024:
+            sz_str = f"{sz / (1024 * 1024 * 1024):.2f} GB"
+        elif sz >= 1024 * 1024:
+            sz_str = f"{sz / (1024 * 1024):.1f} MB"
+        elif sz >= 1024:
+            sz_str = f"{sz / 1024:.1f} KB"
+        else:
+            sz_str = f"{sz} B"
+
+        # Load data (Lazy chunk preview for > 150k rows, Full for smaller)
+        if metadata.num_rows > 150000:
+            engine.load_lazy(file_path)
+            df = engine.load_chunk(offset=0, limit=1000, file_path=file_path).data
+        else:
+            df = engine.load_full(file_path)
+
+        # Register in DuckDB with clean table name (Parquet/CSV as native views for lightning speed on full data)
+        if is_excel:
+            if df is not None and len(df) > 0:
+                self.session.query_engine.register_table(tbl_name, df)
+        else:
+            self.session.query_engine.register_file_view(
+                tbl_name, file_path, preview_df=df, total_rows=metadata.num_rows
+            )
+
+        # Store in registry
+        self.datasets[tbl_name] = {
+            'table_name': tbl_name,
+            'display_name': display_name,
+            'file_name': fname,
+            'file_path': file_path,
+            'format': fmt_name,
+            'metadata': metadata,
+            'df': df,
+            'size_str': sz_str,
+            'rows': metadata.num_rows,
+            'cols': metadata.num_columns,
+            'groups': metadata.num_row_groups,
+            'memory_mb': max(metadata.estimated_memory_bytes // (1024 * 1024), 1)
+        }
+        GLOBAL_DATASETS[tbl_name] = self.datasets[tbl_name]
+
+        # If no active table or custom table name was explicitly provided, make this active
+        if self.active_table is None or self.active_table not in self.datasets or custom_table_name:
+            self.set_active_dataset(tbl_name)
+        else:
+            self._render_cards_contents()
+            self._render_workbook_tabs()
+            self._update_sql_tables_bar()
+
+        self._log_perf(f"Registered {fmt_name} table '{tbl_name}' (alias '{display_name}') from '{fname}' ({metadata.num_rows:,} rows)")
+
+    def set_active_dataset(self, tbl_name: str):
+        """Set a dataset as the active focus across all tabs and pages."""
+        if not tbl_name or tbl_name not in self.datasets:
+            return
+        if self._is_updating_dataset:
+            return
+        self._is_updating_dataset = True
+        try:
+            self.active_table = tbl_name
+            d = self.datasets[tbl_name]
+
+            # Register active table as 'parquet_data' for backward compatibility with queries
+            if d['format'] == 'Excel':
+                if d['df'] is not None and len(d['df']) > 0:
+                    self.session.query_engine.register_table('parquet_data', d['df'])
+            else:
+                self.session.query_engine.register_file_view(
+                    'parquet_data', d['file_path'], preview_df=d['df'], total_rows=d['rows']
+                )
+
+            # Update Top Header
+            if self.lbl_header_rows:
+                self.lbl_header_rows.set_text(f"{d['rows']:,} rows")
+                self.lbl_header_cols.set_text(f"{d['cols']} cols")
+                self.lbl_header_size.set_text(d['size_str'])
+
+            # Update Formula bar default text and badges
+            if self.txt_formula_bar:
+                self.txt_formula_bar.value = f"SELECT * FROM {tbl_name} LIMIT 1000;"
+            if self.badge_formula_rows:
+                self.badge_formula_rows.set_text(f"{min(1000, d['rows']):,} / {d['rows']:,} rows")
+            if self.badge_formula_latency:
+                self.badge_formula_latency.set_text("⚡ 0.0 ms")
+
+            # Reset selected columns to all columns in current dataset
+            if d['df'] is not None:
+                self.selected_columns = set(d['df'].columns)
+
+            # Refresh all views
+            self._render_workbook_tabs()
+            self._update_drawer_column_list()
+            self._render_cards_contents()
+            self._render_grid_contents()
+            self._update_data_table()
+            self._update_schema_tab()
+            self._update_row_groups_tab()
+            self._update_dropdown_columns()
+            self._update_sql_tables_bar()
+
+            try:
+                display_title = d.get('display_name') or d['file_name']
+                ui.notify(f"Active sheet: '{display_title}' ({d['format']})", type='info')
+            except Exception:
+                pass
+        finally:
+            self._is_updating_dataset = False
+
+    def remove_dataset(self, tbl_name: str):
+        """Safely remove a dataset from registry and unregister from DuckDB."""
+        if tbl_name in self.datasets:
+            fname = self.datasets[tbl_name]['file_name']
+            self.session.query_engine.unregister_table(tbl_name)
+            del self.datasets[tbl_name]
+            GLOBAL_DATASETS.pop(tbl_name, None)
+
+            if self.active_table == tbl_name:
+                self.active_table = next(iter(self.datasets.keys())) if self.datasets else None
+                if self.active_table:
+                    self.set_active_dataset(self.active_table)
+                else:
+                    self._reset_active_views()
+
+            self._render_workbook_tabs()
+            self._update_drawer_column_list()
+            self._render_cards_contents()
+            self._render_grid_contents()
+            self._update_sql_tables_bar()
+            try:
+                ui.notify(f"Removed '{fname}'", type='info')
+            except Exception:
+                pass
+
+    def rename_dataset(self, old_name: str, new_name_raw: str) -> bool:
+        """Rename an active dataset in memory, GLOBAL_DATASETS, and DuckDB."""
+        if not old_name or old_name not in self.datasets:
+            try:
+                ui.notify(f"Dataset '{old_name}' not found", type='warning')
+            except Exception:
+                pass
+            return False
+
+        new_name = sanitize_table_name(new_name_raw)
+        if not new_name:
+            try:
+                ui.notify("Invalid table name. Must contain alphanumeric characters.", type='warning')
+            except Exception:
+                pass
+            return False
+
+        if new_name == old_name:
+            try:
+                ui.notify("Table name unchanged.", type='info')
+            except Exception:
+                pass
+            return True
+
+        if new_name in self.datasets and new_name != old_name:
+            try:
+                ui.notify(f"Table name '{new_name}' already exists. Choose a unique name.", type='warning')
+            except Exception:
+                pass
+            return False
+
+        d = self.datasets.pop(old_name)
+        GLOBAL_DATASETS.pop(old_name, None)
+
+        d['table_name'] = new_name
+        d['display_name'] = new_name_raw.strip()
+
+        self.datasets[new_name] = d
+        GLOBAL_DATASETS[new_name] = d
+
+        # DuckDB registration update
+        try:
+            self.session.query_engine.unregister_table(old_name)
+            if d['df'] is not None and len(d['df']) > 0:
+                self.session.query_engine.register_table(new_name, d['df'])
+        except Exception as ex:
+            print(f"Error updating DuckDB table registration: {ex}")
+
+        # If it was the active table, update active table reference and formula bar
+        if self.active_table == old_name:
+            self.active_table = new_name
+            if self.txt_formula_bar and self.txt_formula_bar.value:
+                cur_sql = self.txt_formula_bar.value
+                updated_sql = re.sub(r'\b' + re.escape(old_name) + r'\b', new_name, cur_sql)
+                if updated_sql == cur_sql and old_name in cur_sql:
+                    updated_sql = cur_sql.replace(old_name, new_name)
+                self.txt_formula_bar.value = updated_sql
+
+        self._render_cards_contents()
+        self._render_workbook_tabs()
+        self._update_sql_tables_bar()
+        self._render_grid_contents()
+        self._update_status('Ready', 'positive')
+        try:
+            ui.notify(f"Table renamed to '{new_name}' in DuckDB and memory!", type='positive')
+        except Exception:
+            pass
+        return True
+
+    def open_rename_dialog(self, table_name: Optional[str] = None):
+        """Open modal dialog to rename a dataset and its DuckDB SQL table identifier."""
+        tbl = table_name or self.active_table
+        if not tbl or tbl not in self.datasets:
+            try:
+                ui.notify('No dataset selected to rename', type='warning')
+            except Exception:
+                pass
+            return
+
+        dataset = self.datasets[tbl]
+        orig_filename = dataset['file_name']
+        current_name = dataset['table_name']
+
+        with ui.dialog() as dlg, ui.card().classes('p-6 modern-card gap-4 min-w-[380px] max-w-[500px] border border-gray-200 dark:border-gray-800 shadow-2xl'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.icon('drive_file_rename_outline', size='22px').classes('text-indigo-500')
+                    ui.label('Rename SQL Table / Set Alias').classes('text-base font-bold')
+                ui.button(icon='close', on_click=dlg.close).props('flat round dense size="sm"').classes('text-gray-400')
+
+            with ui.column().classes('w-full gap-1.5 text-xs bg-gray-50 dark:bg-gray-900/60 p-3 rounded-lg border border-gray-200 dark:border-gray-800'):
+                with ui.row().classes('items-center gap-1'):
+                    ui.label('Original File:').classes('text-gray-400 font-semibold')
+                    ui.label(orig_filename).classes('font-mono text-gray-700 dark:text-gray-300 truncate max-w-[300px]')
+                with ui.row().classes('items-center gap-1'):
+                    ui.label('Current SQL Table:').classes('text-gray-400 font-semibold')
+                    ui.badge(current_name, color='indigo').props('outline rounded font-mono text-[10px]')
+
+            txt_new_name = ui.input(
+                label='New Table Name / Alias',
+                value=current_name
+            ).props('dense outlined rounded autofocus').classes('w-full text-xs font-mono')
+
+            # Generate smart suggestions from filename
+            suggested = []
+            stem = Path(orig_filename).stem.split('.')[0]
+            clean_stem = re.sub(r'[^a-zA-Z0-9_]', '_', stem).strip('_').lower()
+            if clean_stem and clean_stem != current_name and clean_stem not in suggested:
+                suggested.append(clean_stem)
+
+            # Strip long hex uuid hashes if present
+            no_hash = re.sub(r'[0-9a-fA-F]{12,}', '', orig_filename)
+            clean_no_hash = sanitize_table_name(no_hash)
+            if clean_no_hash and clean_no_hash != current_name and clean_no_hash not in suggested:
+                suggested.append(clean_no_hash)
+
+            if suggested:
+                with ui.column().classes('w-full gap-1'):
+                    ui.label('Suggestions:').classes('text-[10px] text-gray-400 font-bold')
+                    with ui.row().classes('w-full items-center gap-1.5 flex-wrap'):
+                        for s in suggested[:3]:
+                            def _make_setter(val):
+                                return lambda _: setattr(txt_new_name, 'value', val)
+                            ui.badge(s, color='purple').props('outline rounded cursor-pointer').classes('text-[10px] hover:bg-purple-100 dark:hover:bg-purple-950/50').on('click', _make_setter(s))
+
+            def _apply_rename():
+                new_val = txt_new_name.value
+                if not new_val or not new_val.strip():
+                    ui.notify('Please provide a valid table name', type='warning')
+                    return
+                success = self.rename_dataset(tbl, new_val)
+                if success:
+                    dlg.close()
+
+            with ui.row().classes('w-full items-center justify-end gap-2 mt-2'):
+                ui.button('Cancel', on_click=dlg.close).props('flat text-gray-400').classes('text-xs')
+                ui.button('Save & Apply', icon='check', on_click=_apply_rename).classes('modern-btn-primary text-xs font-bold')
+
+            txt_new_name.on('keydown.enter', _apply_rename)
+
+        dlg.open()
+
+    def _clear_all_datasets(self):
+        """Clear all loaded datasets."""
+        self.datasets.clear()
+        self.active_table = None
+        self.session.query_engine.reset()
+        if self.multi_uploader:
+            try:
+                self.multi_uploader.run_method('reset')
+            except Exception:
+                pass
+        self._reset_active_views()
+        self._render_workbook_tabs()
+        self._update_drawer_column_list()
+        self._render_cards_contents()
+        self._render_grid_contents()
+        self._update_sql_tables_bar()
+        try:
+            ui.notify('All datasets cleared', type='info')
+        except Exception:
+            pass
+
+    def _reset_active_views(self):
+        """Reset views when no dataset is active."""
+        if self.lbl_header_rows:
+            self.lbl_header_rows.set_text('0 rows')
+            self.lbl_header_cols.set_text('0 cols')
+            self.lbl_header_size.set_text('0 B')
+        if self.container_grid_box:
+            self.container_grid_box.clear()
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = ''
+        if self.badge_formula_rows:
+            self.badge_formula_rows.set_text('0 rows')
+        if self.badge_formula_latency:
+            self.badge_formula_latency.set_text('⚡ 0.0 ms')
+        if self.lbl_selected_cell_info:
+            self.lbl_selected_cell_info.set_text('No cell selected')
+        if self.datatable:
+            self.datatable.rows = []
+            self.datatable.columns = []
+            self.datatable.update()
+        if self.table_schema:
+            self.table_schema.rows = []
+            self.table_schema.update()
+        if self.container_row_groups:
+            self.container_row_groups.clear()
+
+    # ==========================================
+    # PAGE 2: EXCEL++ STUDIO & DATA EXPLORER
+    # ==========================================
+    def _render_explorer_page(self):
+        """Full-screen Excel++ Studio with multi-file workbook sheet tabs, SQL formula bar, and virtualized AG Grid."""
+        with ui.card().classes('w-full p-4 modern-card gap-3'):
+            # 1. Top Multi-File Workbook Sheet Tabs
+            self.container_workbook_tabs = ui.row().classes('w-full items-center gap-2 overflow-x-auto pb-1 border-b border-gray-200 dark:border-gray-800')
+            self._render_workbook_tabs()
+
+            # 2. Interactive SQL Formula Bar (fx)
+            with ui.element('div').classes('formula-bar-box w-full p-2 flex items-center gap-2 flex-wrap lg:flex-nowrap'):
+                # Formula 'fx' Indicator Icon
+                with ui.element('div').classes('w-7 h-7 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center flex-shrink-0 shadow-sm'):
+                    ui.label('fx').classes('text-sm font-black font-serif italic text-indigo-500 select-none')
+
+                # Formula Input Bar (Single-line interactive query)
+                init_val = f"SELECT * FROM {self.active_table} LIMIT 1000;" if self.active_table else "SELECT * FROM active_table LIMIT 1000;"
+                self.txt_formula_bar = ui.input(
+                    value=init_val,
+                    placeholder='Type SQL: e.g. SELECT * FROM fact_data WHERE amount > 100 ORDER BY date DESC LIMIT 500;'
+                ).props('dense outlined rounded clearable').classes('flex-1 min-w-[280px] font-mono text-xs')
+                self.txt_formula_bar.on('keydown.enter', self._run_formula_query)
+
+                # Action Buttons
+                with ui.row().classes('items-center gap-1.5 flex-shrink-0'):
+                    ui.button('Run', icon='play_arrow', on_click=self._run_formula_query).classes('modern-btn-primary text-xs px-3 py-1 font-bold')
+                    with ui.button(icon='restart_alt', on_click=self._reset_formula_query).props('flat round dense text-gray-400'):
+                        ui.tooltip('Reset to SELECT * for active sheet')
+
+                # Latency & Rows Badges
+                with ui.row().classes('items-center gap-1.5 flex-shrink-0'):
+                    self.badge_formula_rows = ui.badge('0 rows', color='indigo').props('rounded outline').classes('text-[11px] font-mono')
+                    self.badge_formula_latency = ui.badge('⚡ 0.0 ms', color='emerald').props('rounded outline').classes('text-[11px] font-mono')
+
+                # Active Cell Info Chip
+                self.lbl_selected_cell_info = ui.badge('Click cell to inspect', color='gray').props('rounded outline').classes('text-[11px] font-mono text-gray-400 hidden xl:inline-flex')
+
+                # Copy Dropdown Menu
+                with ui.button('Copy', icon='content_copy').props('dense flat outline rounded text-xs'):
+                    with ui.menu():
+                        ui.menu_item('📋 Copy Active Cell Value', on_click=self._copy_active_cell)
+                        ui.menu_item('📑 Copy Row (TSV for Excel)', on_click=self._copy_active_row_tsv)
+                        ui.menu_item('📦 Copy Row (JSON)', on_click=self._copy_active_row_json)
+                        ui.menu_item('🏷️ Copy Column Headers', on_click=self._copy_column_names)
+                        ui.menu_item('⚡ Copy Formula Query', on_click=self._copy_formula_query)
+
+                # View & Tool Actions
+                with ui.row().classes('items-center gap-1 flex-shrink-0'):
+                    # Density Toggle
+                    self.btn_compact_toggle = ui.button('Compact', icon='density_small', on_click=self._toggle_compact_mode).props('dense flat outline rounded text-xs')
+                    with self.btn_compact_toggle:
+                        ui.tooltip('Toggle between compact spreadsheet view and comfortable view')
+
+                    # Open in Separate Window (Multi-Window Route)
+                    with ui.button(icon='open_in_new', on_click=self._popout_active_sheet).props('dense flat outline rounded text-xs text-indigo-400'):
+                        ui.tooltip('Open active sheet in a separate browser window (for dual monitor / side-by-side view)')
+
+                    # Rename Active Table / Alias
+                    with ui.button(icon='drive_file_rename_outline', on_click=lambda: self.open_rename_dialog()).props('dense flat outline rounded text-xs text-indigo-400'):
+                        ui.tooltip('Rename Active Table / Set Custom Alias')
+
+                    # Right Drawer (Columns Projection) Toggle
+                    self.btn_gear_columns = ui.button(icon='settings', on_click=lambda: self.right_drawer.toggle()).props('dense flat outline rounded text-xs text-gray-400 hover:text-indigo-400')
+                    with self.btn_gear_columns:
+                        ui.tooltip('Columns & Projection Manager (select/filter visible columns)')
+
+            # 3. Full Screen High-Performance Virtualized AG Grid Container
+            self.container_grid_box = ui.column().classes('w-full flex-1 min-h-[580px]')
+            self._render_grid_contents()
+
+    def _render_workbook_tabs(self):
+        """Render Excel-like workbook sheet tabs for all loaded datasets."""
+        if not self.container_workbook_tabs:
+            return
+
+        self.container_workbook_tabs.clear()
+        with self.container_workbook_tabs:
+            if not self.datasets:
+                with ui.row().classes('items-center gap-2 py-1 text-xs text-gray-400'):
+                    ui.icon('info', size='16px')
+                    ui.label('No datasets open. Upload files in the Data Catalog to open sheets.')
+                return
+
+            for tbl_name, d in list(self.datasets.items()):
+                is_active = (tbl_name == self.active_table)
+                badge_fmt_cls = 'badge-excel' if d['format'] == 'Excel' else ('badge-csv' if d['format'] == 'CSV' else 'badge-parquet')
+                tab_cls = 'sheet-tab sheet-tab-active' if is_active else 'sheet-tab'
+
+                with ui.element('div').classes(tab_cls) as tab:
+                    ui.badge(d['format']).props('rounded').classes(f"{badge_fmt_cls} text-[9px] font-extrabold")
+
+                    tab_title = d.get('display_name') or tbl_name
+                    tab_display = tab_title[:20] + "..." if len(tab_title) > 22 else tab_title
+                    ui.label(tab_display).classes('text-xs font-mono font-medium')
+
+                    with ui.tooltip():
+                        ui.label(f"Sheet: {tab_title}")
+                        ui.label(f"SQL Table: {tbl_name}")
+                        ui.label(f"Original File: {d['file_name']}")
+
+                    ui.badge(f"{d['rows']:,}", color='gray').props('rounded outline').classes('text-[9px] font-mono')
+
+                    with ui.button(icon='edit', on_click=lambda _, t=tbl_name: self.open_rename_dialog(t)).props('flat round dense size="xs"').classes('text-gray-400 hover:text-indigo-400'):
+                        ui.tooltip(f"Rename table '{tab_title}' (SQL: {tbl_name})")
+
+                    with ui.button(icon='open_in_new', on_click=lambda _, t=tbl_name: ui.run_javascript(f"window.open('/sheet/{t}', '_blank')")).props('flat round dense size="xs"').classes('text-gray-400 hover:text-indigo-400'):
+                        ui.tooltip(f"Pop out '{tab_title}' into separate browser window")
+
+                    with ui.button(icon='close', on_click=lambda _, t=tbl_name: self.remove_dataset(t)).props('flat round dense size="xs"').classes('text-gray-400 hover:text-rose-400'):
+                        ui.tooltip(f"Close '{tab_title}'")
+
+                    tab.on('click', lambda _, t=tbl_name: self.set_active_dataset(t))
+
+            # Add File Button Tab
+            with ui.button('+ Add File', icon='upload_file', on_click=lambda: self.navigate_to('catalog')).props('flat dense size="sm"').classes('text-xs font-semibold text-indigo-400 ml-2'):
+                ui.tooltip('Upload additional files to open more sheets')
+
+    def _render_grid_contents(self, query_df: Optional[pl.DataFrame] = None):
+        """Render high-performance AG Grid inside container_grid_box."""
+        if not self.container_grid_box:
+            return
+
+        self.container_grid_box.clear()
+        df = query_df if query_df is not None else self.current_df
+
+        with self.container_grid_box:
+            if df is None or len(df) == 0:
+                with ui.column().classes('w-full h-80 items-center justify-center gap-3 modern-card'):
+                    ui.icon('table_view', size='48px').classes('text-gray-400')
+                    ui.label('No data to display').classes('text-base font-bold text-gray-400')
+                    ui.label('Import a Parquet, CSV, or Excel file in the Data Catalog, or run a valid query.').classes('text-xs text-gray-500')
+                return
+
+            col_defs = []
+            for col in df.columns:
+                dt = str(df.schema.get(col, '')).lower()
+                is_numeric = any(n in dt for n in ('int', 'float', 'decimal', 'numeric'))
+                is_date = any(d in dt for d in ('date', 'time'))
+                col_def = {
+                    'field': col,
+                    'headerName': col,
+                    'sortable': True,
+                    'filter': 'agNumberColumnFilter' if is_numeric else ('agDateColumnFilter' if is_date else 'agTextColumnFilter'),
+                    'floatingFilter': True,
+                    'resizable': True,
+                    'minWidth': 110,
+                }
+                if is_numeric:
+                    col_def['type'] = 'numericColumn'
+                col_defs.append(col_def)
+
+            options = {
+                'suppressContextMenu': True,
+                'defaultColDef': {
+                    'sortable': True,
+                    'filter': True,
+                    'floatingFilter': True,
+                    'resizable': True,
+                    'minWidth': 110,
+                },
+                'columnDefs': col_defs,
+                'rowSelection': 'single',
+                'enableCellTextSelection': True,
+                'ensureDomOrder': True,
+                'pagination': True,
+                'paginationPageSize': 50,
+                'rowHeight': 28 if self.compact_mode else 36,
+                'headerHeight': 32 if self.compact_mode else 40,
+                'floatingFiltersHeight': 28 if self.compact_mode else 36,
+            }
+
+            # Excel++ Full Right-Click Context Menu
+            with ui.context_menu().classes('p-1 rounded-xl shadow-2xl modern-card border border-gray-200 dark:border-gray-800 text-xs min-w-[240px]') as self.ctx_menu:
+                with ui.element('div').classes('px-3 py-1.5 border-b border-gray-100 dark:border-gray-800'):
+                    self.lbl_ctx_cell_info = ui.label('Excel++ Context Menu').classes('font-bold text-[11px] font-mono text-indigo-400 truncate')
+
+                # Group 1: Clipboard Copying
+                with ui.column().classes('w-full gap-0.5 py-1'):
+                    ui.menu_item('📋 Copy Cell Value', on_click=self._copy_active_cell).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('🏷️ Copy Column Name', on_click=self._copy_context_column_name).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📑 Copy Row (TSV for Excel)', on_click=self._copy_active_row_tsv).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📊 Copy Row (CSV)', on_click=self._copy_active_row_csv).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📦 Copy Row (JSON)', on_click=self._copy_active_row_json).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📑 Copy All Column Headers', on_click=self._copy_column_names).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+
+                ui.separator().classes('my-0.5')
+
+                # Group 2: Excel Instant Filter & Sort Actions
+                with ui.column().classes('w-full gap-0.5 py-1'):
+                    ui.menu_item('🔍 Filter by this Cell Value', on_click=self._filter_by_cell_value).classes('text-xs text-indigo-500 font-semibold hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('🚫 Exclude this Cell Value', on_click=self._exclude_cell_value).classes('text-xs text-rose-500 font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📈 Sort Ascending by Column', on_click=lambda: self._sort_by_column(ascending=True)).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                    ui.menu_item('📉 Sort Descending by Column', on_click=lambda: self._sort_by_column(ascending=False)).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                    ui.menu_item('↺ Clear Filter & Show All', on_click=self._reset_formula_query).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+                ui.separator().classes('my-0.5')
+
+                # Group 3: Column Projection, Rename & Window
+                with ui.column().classes('w-full gap-0.5 py-1'):
+                    ui.menu_item('✏️ Rename Table / Set Alias', on_click=lambda: self.open_rename_dialog()).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                    ui.menu_item('⚙️ Toggle Projection Drawer', on_click=lambda: self.right_drawer.toggle()).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                    ui.menu_item('🗗 Pop Out to New Window', on_click=self._popout_active_sheet).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+            theme_class = 'ag-theme-quartz-dark compact-grid' if self.compact_mode else 'ag-theme-quartz-dark'
+            grid = ui.aggrid.from_polars(df, options=options)
+            grid.classes(f'w-full h-[calc(100vh-270px)] {theme_class}')
+            grid.on('cellClicked', self._on_cell_clicked)
+            grid.on('cellContextMenu', self._on_cell_context_menu)
+            self.grid_explorer = grid
+
+    def _run_formula_query(self):
+        """Execute SQL query from top formula bar and update AG Grid."""
+        if not self.txt_formula_bar:
+            return
+        query = self.txt_formula_bar.value
+        if not query or not query.strip():
+            ui.notify('Please enter a SQL query in the formula bar', type='warning')
+            return
+
+        try:
+            t0 = time.perf_counter()
+            result_df = self.session.query_engine.execute(query.strip())
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+
+            if self.badge_formula_rows:
+                tot = self.datasets[self.active_table]['rows'] if (self.active_table and self.active_table in self.datasets) else len(result_df)
+                self.badge_formula_rows.set_text(f"{len(result_df):,} / {tot:,} rows")
+            if self.badge_formula_latency:
+                self.badge_formula_latency.set_text(f"⚡ {elapsed_ms:.1f} ms")
+
+            self._render_grid_contents(query_df=result_df)
+
+            result_cols = set(result_df.columns)
+            self.selected_columns = result_cols
+            if self.lbl_drawer_col_count and self.current_df is not None:
+                self.lbl_drawer_col_count.set_text(f"{len(result_cols.intersection(self.current_df.columns))}/{len(self.current_df.columns)}")
+            for col_name, chk in self.col_checkboxes.items():
+                chk.value = (col_name in result_cols)
+
+            self._log_perf(f"Formula query executed in {elapsed_ms:.1f}ms: {len(result_df)} rows")
+        except Exception as ex:
+            ui.notify(f"Formula query error: {str(ex)}", type='negative')
+            self._log_perf(f"Formula query error: {str(ex)}")
+
+    def _reset_formula_query(self):
+        """Reset formula bar to default SELECT * for active dataset."""
+        if not self.active_table:
+            return
+        default_q = f"SELECT * FROM {self.active_table} LIMIT 1000;"
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = default_q
+        if self.current_df is not None:
+            self.selected_columns = set(self.current_df.columns)
+        self._run_formula_query()
+
+    def _on_cell_clicked(self, e):
+        """Track selected cell and display in formula bar / status."""
+        args = getattr(e, 'args', {})
+        if not isinstance(args, dict):
+            return
+        val = args.get('value')
+        col = args.get('colId') or (args.get('colDef') or {}).get('field') or 'col'
+        row = args.get('data') or {}
+        row_idx = args.get('rowIndex', 0)
+
+        self.active_cell_value = val
+        self.active_cell_col = col
+        self.active_row_data = row
+
+        if self.lbl_selected_cell_info:
+            val_display = str(val) if val is not None else "NULL"
+            if len(val_display) > 28:
+                val_display = val_display[:25] + "..."
+            self.lbl_selected_cell_info.set_text(f"R{row_idx + 1}:{col} = {val_display}")
+
+    def _on_cell_context_menu(self, e):
+        """Track right-clicked cell and update context menu details."""
+        args = getattr(e, 'args', {})
+        if not isinstance(args, dict):
+            return
+        val = args.get('value')
+        col = args.get('colId') or (args.get('colDef') or {}).get('field') or 'col'
+        row = args.get('data') or {}
+        row_idx = args.get('rowIndex', 0)
+
+        self.active_cell_value = val
+        self.active_cell_col = col
+        self.active_row_data = row
+        self.active_row_index = row_idx
+
+        val_display = str(val) if val is not None else "NULL"
+        if len(val_display) > 22:
+            val_display = val_display[:19] + "..."
+        if self.lbl_ctx_cell_info:
+            self.lbl_ctx_cell_info.set_text(f"Cell: [{col}] = {val_display}")
+        if self.lbl_selected_cell_info:
+            self.lbl_selected_cell_info.set_text(f"R{row_idx + 1}:{col} = {val_display}")
+
+    def _copy_context_column_name(self):
+        """Copy the column name of the active cell."""
+        if not self.active_cell_col:
+            ui.notify('No column selected. Click or right-click any cell first.', type='warning')
+            return
+        text = str(self.active_cell_col)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(text)});')
+        except Exception:
+            pass
+        ui.notify(f'Copied column name: "{text}"', type='positive')
+
+    def _copy_active_row_csv(self):
+        """Copy active row as CSV format."""
+        if not self.active_row_data:
+            ui.notify('No row selected. Click or right-click any cell in the target row first.', type='warning')
+            return
+        headers = list(self.active_row_data.keys())
+        values = []
+        for k in headers:
+            v = self.active_row_data[k]
+            v_str = str(v) if v is not None else ''
+            if ',' in v_str or '"' in v_str or '\n' in v_str:
+                escaped_quote = v_str.replace('"', '""')
+                v_str = f'"{escaped_quote}"'
+            values.append(v_str)
+        csv_text = ",".join(headers) + "\n" + ",".join(values)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(csv_text)});')
+        except Exception:
+            pass
+        ui.notify('Copied row as CSV!', type='positive')
+
+    def _filter_by_cell_value(self):
+        """Filter the active dataset by the selected cell value."""
+        if not self.active_table:
+            ui.notify('No active table', type='warning')
+            return
+        col = self.active_cell_col
+        val = self.active_cell_value
+        if not col:
+            ui.notify('No cell selected. Click or right-click a cell first.', type='warning')
+            return
+
+        if val is None:
+            where_clause = f'"{col}" IS NULL'
+        elif isinstance(val, (int, float)):
+            where_clause = f'"{col}" = {val}'
+        else:
+            escaped_val = str(val).replace("'", "''")
+            where_clause = f'"{col}" = \'{escaped_val}\''
+
+        query = f'SELECT * FROM {self.active_table} WHERE {where_clause} LIMIT 1000;'
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = query
+        self._run_formula_query()
+        ui.notify(f'Filtered by [{col}] = "{val}"', type='info')
+
+    def _exclude_cell_value(self):
+        """Filter out the selected cell value."""
+        if not self.active_table:
+            ui.notify('No active table', type='warning')
+            return
+        col = self.active_cell_col
+        val = self.active_cell_value
+        if not col:
+            ui.notify('No cell selected. Click or right-click a cell first.', type='warning')
+            return
+
+        if val is None:
+            where_clause = f'"{col}" IS NOT NULL'
+        elif isinstance(val, (int, float)):
+            where_clause = f'"{col}" != {val}'
+        else:
+            escaped_val = str(val).replace("'", "''")
+            where_clause = f'"{col}" != \'{escaped_val}\''
+
+        query = f'SELECT * FROM {self.active_table} WHERE {where_clause} LIMIT 1000;'
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = query
+        self._run_formula_query()
+        ui.notify(f'Excluded [{col}] = "{val}"', type='info')
+
+    def _sort_by_column(self, ascending: bool = True):
+        """Sort dataset by the selected column."""
+        if not self.active_table:
+            ui.notify('No active table', type='warning')
+            return
+        col = self.active_cell_col
+        if not col:
+            ui.notify('No column selected. Click or right-click a cell first.', type='warning')
+            return
+
+        direction = "ASC" if ascending else "DESC"
+        query = f'SELECT * FROM {self.active_table} ORDER BY "{col}" {direction} LIMIT 1000;'
+        if self.txt_formula_bar:
+            self.txt_formula_bar.value = query
+        self._run_formula_query()
+        ui.notify(f'Sorted by [{col}] {direction}', type='info')
+
+    def _copy_active_cell(self):
+        """Copy active cell value to system clipboard."""
+        if self.active_cell_value is None:
+            ui.notify('No cell selected. Click any grid cell first.', type='warning')
+            return
+        text = str(self.active_cell_value)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(text)});')
+        except Exception:
+            pass
+        ui.notify(f'Copied cell value: "{text[:30]}"', type='positive')
+
+    def _copy_active_row_tsv(self):
+        """Copy active row as TSV formatted for pasting directly into Excel."""
+        if not self.active_row_data:
+            ui.notify('No row selected. Click any cell in the target row first.', type='warning')
+            return
+        headers = list(self.active_row_data.keys())
+        values = [str(self.active_row_data[k]) if self.active_row_data[k] is not None else '' for k in headers]
+        tsv_text = "\t".join(headers) + "\n" + "\t".join(values)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(tsv_text)});')
+        except Exception:
+            pass
+        ui.notify('Copied row as TSV (Excel ready)!', type='positive')
+
+    def _copy_active_row_json(self):
+        """Copy active row as formatted JSON."""
+        if not self.active_row_data:
+            ui.notify('No row selected. Click any cell in the target row first.', type='warning')
+            return
+        json_text = json.dumps(self.active_row_data, indent=2, default=str)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(json_text)});')
+        except Exception:
+            pass
+        ui.notify('Copied row as formatted JSON!', type='positive')
+
+    def _copy_column_names(self):
+        """Copy comma-separated column names."""
+        df = self.current_df
+        if df is None:
+            ui.notify('No dataset loaded.', type='warning')
+            return
+        cols = list(df.columns)
+        text = ", ".join(cols)
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(text)});')
+        except Exception:
+            pass
+        ui.notify(f'Copied {len(cols)} column names (comma-separated)!', type='positive')
+
+    def _copy_formula_query(self):
+        """Copy SQL formula query."""
+        query = (self.txt_formula_bar.value or '').strip() if self.txt_formula_bar else ''
+        if not query:
+            ui.notify('Formula bar is empty.', type='warning')
+            return
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(query)});')
+        except Exception:
+            pass
+        ui.notify('Copied SQL formula to clipboard!', type='positive')
+
+    def _toggle_compact_mode(self):
+        """Toggle compact Excel-like density mode."""
+        self.compact_mode = not self.compact_mode
+        if self.btn_compact_toggle:
+            if self.compact_mode:
+                self.btn_compact_toggle.props('color=indigo')
+                self.btn_compact_toggle.set_text('Comfortable')
+            else:
+                self.btn_compact_toggle.props(remove='color=indigo')
+                self.btn_compact_toggle.set_text('Compact')
+        self._render_grid_contents()
+        ui.notify(f"Grid density: {'Compact' if self.compact_mode else 'Comfortable'}", type='info')
+
+    def _popout_active_sheet(self):
+        """Open current active dataset in a dedicated standalone browser window."""
+        if not self.active_table:
+            ui.notify('No active dataset to pop out', type='warning')
+            return
+        try:
+            ui.run_javascript(f"window.open('/sheet/{self.active_table}', '_blank');")
+        except Exception:
+            pass
+
+    # ==========================================
+    # PAGE 3: DUCKDB SQL STUDIO (CROSS-TABLE)
+    # ==========================================
+    def _render_sql_page(self):
+        """Dedicated SQL Studio workspace powered by DuckDB over all registered DataFrames."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            # Header & Cross-Format actions
+            with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                with ui.column().classes('gap-0'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.label('DuckDB Multi-Table SQL Studio').classes('text-lg font-bold')
+                        ui.badge('Cross-Format SQL', color='emerald').props('rounded outline').classes('text-xs font-bold')
+                    ui.label('Query and JOIN any combination of loaded Parquet and CSV files in memory').classes('text-xs text-gray-500')
+
+                # Quick Multi-Table Action Buttons
+                with ui.row().classes('items-center gap-1.5 flex-wrap'):
+                    ui.button('SELECT * LIMIT 50', on_click=lambda: self._set_sql("SELECT * FROM parquet_data LIMIT 50;")).props('dense flat outline rounded').classes('text-xs')
+                    ui.button('Generate Parquet + CSV JOIN', icon='hub', on_click=self._generate_join_snippet).props('dense flat outline rounded text-secondary').classes('text-xs font-semibold')
+                    ui.button('UNION ALL Tables', icon='merge', on_click=self._generate_union_snippet).props('dense flat outline rounded text-accent').classes('text-xs font-semibold')
+
+            # Available SQL Tables Pills Bar
+            with ui.card().classes('w-full p-2.5 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-1'):
+                with ui.row().classes('w-full items-center justify-between text-xs'):
+                    ui.label('AVAILABLE TABLES IN DUCKDB (PARQUET & CSV):').classes('font-bold text-gray-400 tracking-wider text-[11px]')
+                    ui.label('Click any table pill to insert template query').classes('text-gray-400')
+                self.container_sql_tables_bar = ui.row().classes('w-full items-center gap-2 flex-wrap mt-1')
+                self._update_sql_tables_bar()
+
+            # Monospace SQL Textarea
+            with ui.element('div').classes('w-full sql-editor-container p-2 bg-gray-50 dark:bg-gray-900'):
+                self.txt_sql_query = ui.textarea(
+                    placeholder='SELECT * FROM parquet_data LIMIT 100;'
+                ).props('outlined dense autogrow rows=5').classes('w-full font-mono text-sm')
+                self.txt_sql_query.value = "SELECT * FROM parquet_data LIMIT 100;"
+
+            # Action Bar & Result Counters
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.button('Run SQL Query', icon='play_circle', on_click=self._run_sql_query).classes('modern-btn-primary')
+                    ui.button('Clear Results', icon='clear', on_click=self._clear_sql_results).props('flat dense')
+
+                with ui.row().classes('items-center gap-3'):
+                    with ui.row().classes('items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800'):
+                        ui.icon('tag', size='15px').classes('text-indigo-500')
+                        self.badge_sql_rows = ui.label('0 rows').classes('text-xs font-bold text-indigo-600 dark:text-indigo-400')
+
+                    with ui.row().classes('items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800'):
+                        ui.icon('timer', size='15px').classes('text-emerald-500')
+                        self.badge_sql_time = ui.label('0 ms').classes('text-xs font-bold text-emerald-600 dark:text-emerald-400')
+
+                    ui.button('Save as Temp Table', icon='save', on_click=self._save_sql_as_temp).props('flat dense text-primary').classes('text-xs font-semibold')
+
+            # SQL Results Table
+            self.datatable_sql = ui.table(
+                columns=[],
+                rows=[],
+                pagination={'rowsPerPage': 50}
+            ).classes('w-full').props('flat bordered dense separator="cell"')
+
+    # ==========================================
+    # PAGE 4: VISUALIZATIONS (PLOTLY)
+    # ==========================================
+    def _render_visualize_page(self):
+        """Visualizations Studio with Plotly Express."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Interactive Plotly Visualizer').classes('text-lg font-bold')
+                    ui.label('Generate Plotly charts directly from your active dataset').classes('text-xs text-gray-500')
+
+            # Controls Toolbar
+            with ui.row().classes('w-full items-center gap-3 flex-wrap p-3 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800'):
+                self.cmb_chart_type = ui.select(
+                    ['Histogram', 'Bar Chart', 'Scatter Plot', 'Line Chart', 'Box Plot', 'Pie Chart', 'Correlation Heatmap'],
+                    value='Histogram',
+                    label='Chart Type'
+                ).props('dense outlined rounded').classes('w-44 text-xs')
+
+                self.cmb_chart_x = ui.select([], label='Column (X-Axis)').props('dense outlined rounded').classes('w-56 text-xs')
+                self.cmb_chart_y = ui.select([], label='Optional Column (Y-Axis)').props('dense outlined rounded').classes('w-56 text-xs')
+
+                ui.button('Generate Chart', icon='bar_chart', on_click=self._generate_chart).classes('modern-btn-primary text-xs')
+
+            # Dynamic Chart Box
+            self.chart_container = ui.column().classes('w-full min-h-[460px] flex items-center justify-center')
+            with self.chart_container:
+                ui.label('Select chart options and click "Generate Chart" to visualize data').classes('text-sm text-gray-400')
+
+    # ==========================================
+    # PAGE 5: COLUMN PROFILER
+    # ==========================================
+    def _render_profiler_page(self):
+        """Column statistical profiler page."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Column Profiler & Distributions').classes('text-lg font-bold')
+                    ui.label('Multi-threaded SIMD statistics and frequency distributions for active dataset').classes('text-xs text-gray-500')
+
+            # Column selector
+            with ui.row().classes('items-center gap-3'):
+                self.cmb_profiler_col = ui.select([], label='Select Column to Profile').props('dense outlined rounded').classes('w-72 text-xs')
+                ui.button('Analyze Column', icon='insights', on_click=self._profile_column).classes('modern-btn-primary text-xs')
+
+            # Profiler results container
+            self.container_profiler_results = ui.column().classes('w-full gap-4')
+            with self.container_profiler_results:
+                ui.label('Pick a column above and click Analyze to view deep statistics.').classes('text-sm text-gray-400')
+
+    # ==========================================
+    # PAGE 6: SCHEMA & TYPES
+    # ==========================================
+    def _render_schema_page(self):
+        """Schema viewer displaying Arrow/Polars datatypes and nullability."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            with ui.row().classes('items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Dataset Schema & Column Types').classes('text-lg font-bold')
+                    ui.label('Detailed inspection of column structures, physical datatypes, and null constraints').classes('text-xs text-gray-500')
+
+            self.table_schema = ui.table(
+                columns=[
+                    {'name': 'index', 'label': '#', 'field': 'index', 'align': 'left'},
+                    {'name': 'name', 'label': 'Column Name', 'field': 'name', 'align': 'left', 'sortable': True},
+                    {'name': 'dtype', 'label': 'Data Type', 'field': 'dtype', 'align': 'left', 'sortable': True},
+                    {'name': 'nullable', 'label': 'Nullable', 'field': 'nullable', 'align': 'center'}
+                ],
+                rows=[],
+                pagination={'rowsPerPage': 50}
+            ).classes('w-full').props('flat bordered dense separator="cell"')
+
+    # ==========================================
+    # PAGE 7: ROW GROUPS / CHUNKS
+    # ==========================================
+    def _render_row_groups_page(self):
+        """Physical row group / chunk inspector page."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            with ui.row().classes('items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Row Groups & Storage Layout').classes('text-lg font-bold')
+                    ui.label('Physical layout, compressed byte size, and column chunk offsets for active dataset').classes('text-xs text-gray-500')
+
+            self.container_row_groups = ui.column().classes('w-full gap-3')
+            with self.container_row_groups:
+                ui.label('Select an active dataset to inspect row groups.').classes('text-sm text-gray-400')
+
+    # ==========================================
+    # PAGE 8: EXPORT CENTER
+    # ==========================================
+    def _render_export_page(self):
+        """Export center with format cards."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.column().classes('gap-0'):
+                ui.label('Export Center').classes('text-lg font-bold')
+                ui.label('Export active dataset or filtered subsets into multiple formats (convert CSV to Parquet or vice-versa!)').classes('text-xs text-gray-500')
+
+            with ui.element('div').classes('grid grid-cols-1 md:grid-cols-4 gap-4'):
+                # CSV Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('table_view', size='22px').classes('text-emerald-500')
+                        ui.label('CSV Format').classes('font-bold text-base')
+                    ui.label('Standard comma-separated text file, ideal for spreadsheets and ETL.').classes('text-xs text-gray-500')
+                    ui.button('Download CSV', icon='file_download', on_click=lambda: self._trigger_export('CSV')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+                # Excel Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('border_all', size='22px').classes('text-green-600')
+                        ui.label('Excel (.xlsx)').classes('font-bold text-base')
+                    ui.label('Native Microsoft Excel workbook with automatic type formatting.').classes('text-xs text-gray-500')
+                    ui.button('Download Excel', icon='file_download', on_click=lambda: self._trigger_export('Excel')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+                # JSON Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('code', size='22px').classes('text-amber-500')
+                        ui.label('JSON Format').classes('font-bold text-base')
+                    ui.label('Hierarchical JSON array format, suitable for web APIs and NoSQL.').classes('text-xs text-gray-500')
+                    ui.button('Download JSON', icon='file_download', on_click=lambda: self._trigger_export('JSON')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+                # Parquet Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('inventory_2', size='22px').classes('text-indigo-500')
+                        ui.label('Parquet Format').classes('font-bold text-base')
+                    ui.label('Columnar Snappy-compressed binary file with schema preservation.').classes('text-xs text-gray-500')
+                    ui.button('Download Parquet', icon='file_download', on_click=lambda: self._trigger_export('Parquet')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+            self.lbl_export_status = ui.label('').classes('text-xs font-semibold text-emerald-500')
+
+    # ==========================================
+    # PAGE 9: TELEMETRY & LOGS
+    # ==========================================
+    def _render_telemetry_page(self):
+        """Real-time performance telemetry and logs."""
+        with ui.card().classes('w-full p-5 modern-card gap-4'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Performance Telemetry & Logs').classes('text-lg font-bold')
+                    ui.label('Track query durations, I/O latency, and memory allocation').classes('text-xs text-gray-500')
+
+                with ui.row().classes('items-center gap-3'):
+                    self.lbl_perf_total = ui.badge('Uptime: 0s', color='primary').props('rounded outline').classes('font-mono text-xs')
+                    self.lbl_perf_entries = ui.badge('Logs: 0', color='indigo').props('rounded').classes('font-mono text-xs')
+
+            self.txt_perf_log = ui.code('Application initialized.\n', language='text').classes('w-full p-4 rounded-xl font-mono text-xs bg-gray-900 text-gray-200 border border-gray-800')
+
+    # ==========================================
+    # DATA VIEWS UPDATERS
+    # ==========================================
+    def _update_status(self, text: str, variant: str = 'positive'):
+        """Update top status indicator."""
+        if self.lbl_status:
+            self.lbl_status.set_text(text)
+            color_map = {
+                'positive': ('text-emerald-600 dark:text-emerald-400', 'bg-emerald-500'),
+                'warning': ('text-amber-600 dark:text-amber-400', 'bg-amber-500'),
+                'negative': ('text-rose-600 dark:text-rose-400', 'bg-rose-500'),
+                'info': ('text-indigo-600 dark:text-indigo-400', 'bg-indigo-500'),
+            }
+            txt_color, dot_color = color_map.get(variant, color_map['positive'])
+            self.lbl_status.classes(remove='text-emerald-600 text-amber-600 text-rose-600 text-indigo-600 dark:text-emerald-400 dark:text-amber-400 dark:text-rose-400 dark:text-indigo-400', add=txt_color)
+            self.status_indicator.classes(remove='bg-emerald-500 bg-amber-500 bg-rose-500 bg-indigo-500', add=dot_color)
+
+    def _update_data_table(self):
+        """Populate Data Preview table from active dataset."""
+        if not self.datatable:
+            return
+        df = self.current_df
+        if df is None or len(df) == 0:
+            return
+
+        if self.lbl_explorer_dataset:
+            fmt = self.datasets[self.active_table]['format']
+            fname = self.datasets[self.active_table]['file_name']
+            self.lbl_explorer_dataset.set_text(f"[{fmt}] {fname}")
+
+        columns = [{'name': col, 'label': col, 'field': col, 'align': 'left', 'sortable': True} for col in df.columns]
+        preview_data = df.head(int(self.num_preview_rows.value if self.num_preview_rows else 100))
+        self.datatable.columns = columns
+        self.datatable.rows = preview_data.to_dicts()
+        self.datatable.update()
+
+    def _refresh_data(self):
+        """Handle view mode & row count changes."""
+        if not self.datatable:
+            return
+        df = self.current_df
+        if df is None:
+            try:
+                ui.notify('No active dataset', type='warning')
+            except Exception:
+                pass
+            return
+
+        mode = self.cmb_view_mode.value if self.cmb_view_mode else 'Head'
+        n_rows = int(self.num_preview_rows.value if self.num_preview_rows else 100)
+
+        if mode == 'Tail':
+            subset = df.tail(n_rows)
+        elif mode == 'Sample':
+            subset = df.sample(min(n_rows, len(df)), seed=42)
+        else:
+            subset = df.head(n_rows)
+
+        self.datatable.rows = subset.to_dicts()
+        self.datatable.update()
+        try:
+            ui.notify(f'Displaying {len(subset)} rows ({mode} view)', type='info')
+        except Exception:
+            pass
+
+    def _update_schema_tab(self):
+        """Populate Schema tab for active dataset."""
+        if not self.table_schema:
+            return
+        meta = self.current_metadata
+        if not meta:
+            return
+
+        schema_rows = []
+        for i, col in enumerate(meta.schema):
+            schema_rows.append({
+                'index': i + 1,
+                'name': col.name,
+                'dtype': col.dtype,
+                'nullable': '✓ Yes' if col.nullable else '✗ No'
+            })
+        self.table_schema.rows = schema_rows
+        self.table_schema.update()
+
+    def _update_row_groups_tab(self):
+        """Populate Row Groups tab for active dataset."""
+        if not self.container_row_groups:
+            return
+        meta = self.current_metadata
+        if not meta:
+            return
+
+        self.container_row_groups.clear()
+        with self.container_row_groups:
+            d = self.datasets.get(self.active_table, {})
+            fmt = d.get('format', 'Parquet')
+            if fmt == 'CSV':
+                with ui.card().classes('w-full p-4 modern-card gap-2'):
+                    ui.label('CSV Flat File Structure').classes('font-bold text-sm')
+                    ui.label(f"Single continuous columnar table with {meta.num_rows:,} rows across {meta.num_columns} columns.").classes('text-xs text-gray-500')
+                return
+
+            num_rg = len(meta.row_groups)
+            avg_rows = meta.num_rows // max(num_rg, 1)
+
+            # Summary KPIs Banner at top of Row Groups page
+            with ui.card().classes('w-full p-4 modern-card gap-3'):
+                with ui.row().classes('w-full items-center justify-between'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('view_agenda', size='22px').classes('text-indigo-500')
+                        ui.label(f"Parquet Physical Layout ({num_rg} Row Groups)").classes('font-bold text-sm')
+                    ui.badge(d.get('size_str', ''), color='indigo').props('rounded font-bold text-xs')
+
+                with ui.row().classes('w-full gap-4 items-center flex-wrap text-xs text-gray-400'):
+                    with ui.row().classes('items-center gap-1'):
+                        ui.label('Total Records:').classes('font-semibold')
+                        ui.label(f"{meta.num_rows:,}").classes('font-mono font-bold text-indigo-400')
+                    with ui.row().classes('items-center gap-1'):
+                        ui.label('Row Groups:').classes('font-semibold')
+                        ui.label(f"{num_rg:,}").classes('font-mono font-bold text-purple-400')
+                    with ui.row().classes('items-center gap-1'):
+                        ui.label('Avg Rows / Group:').classes('font-semibold')
+                        ui.label(f"{avg_rows:,}").classes('font-mono font-bold text-emerald-400')
+                    with ui.row().classes('items-center gap-1'):
+                        ui.label('Compression:').classes('font-semibold')
+                        sample_comp = meta.row_groups[0].columns[0].get('compression', 'SNAPPY') if (num_rg and meta.row_groups[0].columns) else 'SNAPPY'
+                        ui.badge(sample_comp, color='purple').props('outline rounded text-[10px]')
+
+            if num_rg > 50:
+                with ui.element('div').classes('w-full p-2.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/40 border border-indigo-200/50 dark:border-indigo-800/40 flex items-center justify-between text-xs'):
+                    ui.label(f"Showing first 50 of {num_rg} row groups. All {meta.num_rows:,} rows are fully indexed and queryable in DuckDB & AG Grid.").classes('text-indigo-400 font-medium')
+                    ui.badge(f"50 / {num_rg} groups", color='indigo').props('rounded text-[10px]')
+
+            display_groups = meta.row_groups[:50]
+            for i, rg in enumerate(display_groups):
+                with ui.card().classes('w-full p-3.5 modern-card gap-2'):
+                    with ui.row().classes('w-full items-center justify-between'):
+                        with ui.row().classes('items-center gap-2'):
+                            ui.badge(f"Row Group #{i}", color='indigo').props('rounded font-bold')
+                            ui.label(f"{rg.num_rows:,} rows").classes('font-bold text-sm')
+                        sz_mb = rg.total_byte_size / (1024 * 1024)
+                        ui.label(f"Size: {sz_mb:.2f} MB ({rg.total_byte_size:,} B)").classes('text-xs text-gray-500 font-mono')
+
+                    with ui.row().classes('w-full gap-2 flex-wrap mt-1'):
+                        for col in rg.columns[:8]:
+                            comp = col.get('compression', 'UNCOMPRESSED')
+                            sz = col.get('compressed_size', 0)
+                            ui.badge(f"{col['name']}: {comp} ({sz:,} B)", color='purple').props('outline rounded').classes('text-[11px]')
+
+    def _update_dropdown_columns(self):
+        """Update column select options in Visualizer and Profiler."""
+        df = self.current_df
+        if df is None:
+            return
+        cols = list(df.columns)
+        if self.cmb_chart_x:
+            self.cmb_chart_x.set_options(cols)
+            if cols:
+                self.cmb_chart_x.value = cols[0]
+        if self.cmb_chart_y:
+            self.cmb_chart_y.set_options(['None'] + cols)
+            self.cmb_chart_y.value = 'None'
+
+        if self.cmb_profiler_col:
+            self.cmb_profiler_col.set_options(cols)
+            if cols:
+                self.cmb_profiler_col.value = cols[0]
+
+    # ==========================================
+    # SQL STUDIO ACTIONS
+    # ==========================================
+    def _update_sql_tables_bar(self):
+        """Update available tables pill bar in SQL Studio."""
+        if not self.container_sql_tables_bar:
+            return
+
+        self.container_sql_tables_bar.clear()
+        with self.container_sql_tables_bar:
+            tables = self.session.query_engine.get_tables()
+            if not tables:
+                ui.label('No tables registered yet. Add a Parquet or CSV file in Data Catalog.').classes('text-xs text-gray-400')
+                return
+
+            for tbl in tables:
+                info = self.session.query_engine.get_table_info(tbl)
+                fmt_tag = "TBL"
+                if tbl in self.datasets:
+                    fmt_tag = self.datasets[tbl]['format']
+                elif tbl == 'parquet_data':
+                    fmt_tag = "ACTIVE"
+
+                with ui.element('div').classes('px-2.5 py-1 rounded-lg brand-badge flex items-center gap-1.5 cursor-pointer hover:opacity-80 transition-all') as p:
+                    ui.icon('table_view', size='14px')
+                    ui.badge(fmt_tag).props('rounded outline').classes('text-[9px]')
+                    ui.label(tbl).classes('font-mono font-bold text-xs')
+                    ui.badge(f"{info['rows']:,}", color='indigo').props('rounded').classes('text-[10px]')
+                    if tbl in self.datasets:
+                        with ui.button(icon='edit', on_click=lambda _, t=tbl: self.open_rename_dialog(t)).props('flat round dense size="xs"').classes('text-gray-400 hover:text-indigo-400'):
+                            ui.tooltip(f"Rename SQL Table '{tbl}'")
+                    p.on('click', lambda _, t=tbl: self._set_sql(f"SELECT * FROM {t} LIMIT 50;"))
+
+    def _run_sql_query(self):
+        """Execute SQL query using DuckDB."""
+        query = self.txt_sql_query.value
+        if not query or not query.strip():
+            ui.notify('Please enter a SQL query', type='warning')
+            return
+
+        try:
+            t0 = time.perf_counter()
+            result_df = self.session.query_engine.execute(query)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+
+            self.badge_sql_rows.set_text(f"{len(result_df):,} rows")
+            self.badge_sql_time.set_text(f"{elapsed_ms:.1f} ms")
+
+            # Update results table
+            cols = [{'name': c, 'label': c, 'field': c, 'align': 'left', 'sortable': True} for c in result_df.columns]
+            self.datatable_sql.columns = cols
+            self.datatable_sql.rows = result_df.to_dicts()
+            self.datatable_sql.update()
+
+            self._log_perf(f"SQL: '{query[:40]}...' -> {len(result_df)} rows in {elapsed_ms:.1f}ms")
+            ui.notify(f"Query returned {len(result_df):,} rows in {elapsed_ms:.1f}ms", type='positive')
+
+        except Exception as ex:
+            ui.notify(f"SQL Error: {str(ex)}", type='negative')
+
+    def _clear_sql_results(self):
+        """Clear SQL results table."""
+        self.datatable_sql.rows = []
+        self.datatable_sql.update()
+        self.badge_sql_rows.set_text('0 rows')
+        self.badge_sql_time.set_text('0 ms')
+
+    def _save_sql_as_temp(self):
+        """Save current SQL result as temp table."""
+        query = self.txt_sql_query.value
+        if not query:
+            return
+        tbl_name = f"query_result_{len(self.session.query_engine.get_tables()) + 1}"
+        try:
+            df = self.session.query_engine.execute(query)
+            self.session.query_engine.register_table(tbl_name, df)
+            self._update_sql_tables_bar()
+            ui.notify(f"Saved as temporary table '{tbl_name}'", type='positive')
+        except Exception as ex:
+            ui.notify(f"Failed to save temp table: {str(ex)}", type='negative')
+
+    def _generate_join_snippet(self):
+        """Generate an intelligent multi-table join snippet between loaded tables."""
+        tables = [t for t in self.session.query_engine.get_tables() if t != 'parquet_data']
+        if len(tables) < 2:
+            ui.notify('Load at least 2 datasets to generate a multi-table JOIN query', type='warning')
+            return
+
+        # Prioritize joining a Parquet and a CSV table if both exist!
+        t1, t2 = tables[0], tables[1]
+        for tbl in tables:
+            if tbl in self.datasets and self.datasets[tbl]['format'] == 'Parquet':
+                t1 = tbl
+                break
+        for tbl in tables:
+            if tbl != t1 and tbl in self.datasets and self.datasets[tbl]['format'] == 'CSV':
+                t2 = tbl
+                break
+
+        cols1 = set(self.session.query_engine.get_table_info(t1)['dtypes'].keys())
+        cols2 = set(self.session.query_engine.get_table_info(t2)['dtypes'].keys())
+        common = list(cols1.intersection(cols2))
+
+        fmt1 = self.datasets[t1]['format'] if t1 in self.datasets else 'TABLE'
+        fmt2 = self.datasets[t2]['format'] if t2 in self.datasets else 'TABLE'
+
+        if common:
+            join_col = common[0]
+            query = f"""-- Cross-Format JOIN: Joining {fmt1} ('{t1}') and {fmt2} ('{t2}') on common key '{join_col}':
+SELECT 
+    t1.*,
+    t2.*
+FROM {t1} t1
+INNER JOIN {t2} t2 ON t1."{join_col}" = t2."{join_col}"
+LIMIT 50;"""
+        else:
+            query = f"""-- Multi-Table JOIN across '{t1}' and '{t2}':
+SELECT 
+    t1.*,
+    t2.*
+FROM {t1} t1
+CROSS JOIN {t2} t2
+LIMIT 50;"""
+
+        self.txt_sql_query.value = query
+        ui.notify(f"Generated JOIN query between '{t1}' ({fmt1}) and '{t2}' ({fmt2})", type='info')
+
+    def _generate_union_snippet(self):
+        """Generate a UNION ALL template across compatible loaded tables."""
+        tables = [t for t in self.session.query_engine.get_tables() if t != 'parquet_data']
+        if len(tables) < 2:
+            ui.notify('Load at least 2 datasets to generate a UNION ALL query', type='warning')
+            return
+
+        query = " UNION ALL\n".join([f"SELECT * FROM {t}" for t in tables[:3]]) + "\nLIMIT 100;"
+        self.txt_sql_query.value = query
+        ui.notify("Generated UNION ALL query template", type='info')
+
+    def _set_sql(self, sql_str: str):
+        """Set SQL query text."""
+        self.txt_sql_query.value = sql_str
+
+    # ==========================================
+    # VISUALIZATIONS LOGIC
+    # ==========================================
+    def _generate_chart(self):
+        """Generate Plotly chart from active dataset."""
+        df = self.current_df
+        if df is None:
+            ui.notify('No active dataset', type='warning')
+            return
+
+        chart_type = self.cmb_chart_type.value
+        col_x = self.cmb_chart_x.value
+        col_y = self.cmb_chart_y.value if self.cmb_chart_y.value != 'None' else None
+
+        if not col_x:
+            ui.notify('Please select an X column', type='warning')
+            return
+
+        try:
+            import plotly.express as px
+
+            chart_df = df.sample(min(15000, len(df)), seed=42).to_pandas()
+            tpl = 'plotly_dark' if self.dark_mode.value else 'plotly_white'
+
+            if chart_type == 'Histogram':
+                fig = px.histogram(chart_df, x=col_x, nbins=40, template=tpl, color_discrete_sequence=['#6366f1'])
+            elif chart_type == 'Bar Chart':
+                counts = chart_df[col_x].value_counts().head(25).reset_index()
+                counts.columns = [col_x, 'count']
+                fig = px.bar(counts, x=col_x, y='count', template=tpl, color_discrete_sequence=['#8b5cf6'])
+            elif chart_type == 'Scatter Plot':
+                if not col_y:
+                    ui.notify('Scatter plot requires both X and Y columns', type='warning')
+                    return
+                fig = px.scatter(chart_df, x=col_x, y=col_y, template=tpl, color_discrete_sequence=['#06b6d4'])
+            elif chart_type == 'Line Chart':
+                if col_y:
+                    fig = px.line(chart_df.head(500), x=col_x, y=col_y, template=tpl, color_discrete_sequence=['#6366f1'])
+                else:
+                    fig = px.line(chart_df.head(500), y=col_x, template=tpl, color_discrete_sequence=['#6366f1'])
+            elif chart_type == 'Box Plot':
+                fig = px.box(chart_df, y=col_x, x=col_y if col_y else None, template=tpl, color_discrete_sequence=['#ec4899'])
+            elif chart_type == 'Pie Chart':
+                counts = chart_df[col_x].value_counts().head(12).reset_index()
+                counts.columns = [col_x, 'count']
+                fig = px.pie(counts, names=col_x, values='count', template=tpl)
+            elif chart_type == 'Correlation Heatmap':
+                numeric_df = chart_df.select_dtypes(include=['number'])
+                if len(numeric_df.columns) < 2:
+                    ui.notify('Need at least 2 numeric columns for correlation', type='warning')
+                    return
+                corr = numeric_df.corr()
+                fig = px.imshow(corr, text_auto='.2f', template=tpl, color_continuous_scale='Viridis')
+            else:
+                ui.notify(f"Unknown chart type: {chart_type}", type='warning')
+                return
+
+            fig.update_layout(margin=dict(l=20, r=20, t=30, b=20), height=460)
+
+            self.chart_container.clear()
+            with self.chart_container:
+                ui.plotly(fig).classes('w-full')
+            ui.notify(f"Generated {chart_type}", type='positive')
+
+        except Exception as ex:
+            ui.notify(f"Chart render error: {str(ex)}", type='negative')
+
+    # ==========================================
+    # COLUMN PROFILER LOGIC
+    # ==========================================
+    def _profile_column(self):
+        """Analyze selected column of active dataset."""
+        df = self.current_df
+        if df is None:
+            return
+        col = self.cmb_profiler_col.value
+        if not col:
+            ui.notify('Please select a column', type='warning')
+            return
+
+        profiler = ColumnProfiler(df)
+        stats = profiler.profile_column(col)
+
+        d = self.datasets.get(self.active_table, {})
+        tot_rows = d.get('rows', len(df))
+        is_sampled = tot_rows > len(df)
+
+        self.container_profiler_results.clear()
+        with self.container_profiler_results:
+            if is_sampled:
+                with ui.element('div').classes('w-full p-2.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-center justify-between text-xs'):
+                    ui.label(f"⚡ Instant Profile Preview (Computed on first {len(df):,} of {tot_rows:,} records in '{self.active_table}')").classes('font-semibold text-indigo-500')
+                    ui.badge(f"{len(df):,} / {tot_rows:,} rows", color='indigo').props('rounded text-[10px]')
+
+            # Top Summary Cards
+            with ui.element('div').classes('grid grid-cols-2 md:grid-cols-4 gap-3 w-full'):
+                with ui.element('div').classes('metric-box'):
+                    ui.label('DATA TYPE').classes('text-[11px] font-bold text-gray-500')
+                    ui.label(stats.dtype).classes('text-lg font-black text-indigo-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('TOTAL / NULLS').classes('text-[11px] font-bold text-gray-500')
+                    ui.label(f"{stats.null_count:,} ({stats.null_pct}%)").classes('text-lg font-black text-rose-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('UNIQUE VALUES').classes('text-[11px] font-bold text-gray-500')
+                    ui.label(f"{stats.unique_count:,} ({stats.unique_pct}%)").classes('text-lg font-black text-purple-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('DISTRIBUTION').classes('text-[11px] font-bold text-gray-500')
+                    val_str = f"Mean: {stats.mean}" if stats.mean is not None else f"Len: {stats.mean_length}" if stats.mean_length else "N/A"
+                    ui.label(str(val_str)).classes('text-lg font-black text-emerald-500')
+
+            # Numeric specifics
+            if stats.mean is not None:
+                with ui.card().classes('w-full p-4 modern-card'):
+                    ui.label('Numerical Summary Statistics').classes('text-xs font-bold uppercase text-gray-400')
+                    with ui.row().classes('w-full justify-between items-center text-sm py-1'):
+                        ui.label(f"Min: {stats.min:,}").classes('font-mono font-semibold')
+                        ui.label(f"Q1 (25%): {stats.q1}").classes('font-mono')
+                        ui.label(f"Median (50%): {stats.median}").classes('font-mono font-bold text-indigo-500')
+                        ui.label(f"Q3 (75%): {stats.q3}").classes('font-mono')
+                        ui.label(f"Max: {stats.max:,}").classes('font-mono font-semibold')
+                        ui.label(f"Std Dev: {stats.std}").classes('font-mono')
+
+            # Top 10 Frequency Table
+            if stats.top_values:
+                with ui.card().classes('w-full p-4 modern-card gap-2'):
+                    ui.label('Top 10 Most Frequent Values').classes('text-xs font-bold uppercase text-gray-400')
+                    ui.table(
+                        columns=[
+                            {'name': 'value', 'label': 'Value', 'field': 'value', 'align': 'left'},
+                            {'name': 'count', 'label': 'Occurrences', 'field': 'count', 'align': 'right'},
+                            {'name': 'pct', 'label': 'Percentage', 'field': 'pct', 'align': 'right'}
+                        ],
+                        rows=stats.top_values,
+                        pagination={'rowsPerPage': 10}
+                    ).classes('w-full').props('flat bordered dense separator="cell"')
+
+    # ==========================================
+    # EXPORT LOGIC
+    # ==========================================
+    def _trigger_export(self, fmt: str):
+        """Export active dataset to chosen format and initiate browser download."""
+        df = self.current_df
+        if df is None:
+            ui.notify('No active dataset to export', type='warning')
+            return
+
+        try:
+            fname = self.datasets[self.active_table]['table_name']
+            if fmt == 'CSV':
+                data = ExportService.to_csv(df)
+                ext = 'csv'
+            elif fmt == 'JSON':
+                data = ExportService.to_json(df)
+                ext = 'json'
+            elif fmt == 'Excel':
+                data, _ = ExportService.to_excel(df)
+                ext = 'xlsx'
+            elif fmt == 'Parquet':
+                data = ExportService.to_parquet(df)
+                ext = 'parquet'
+            else:
+                ui.notify(f"Unknown format: {fmt}", type='warning')
+                return
+
+            ui.download(data, f"{fname}_export.{ext}")
+            msg = f"Exported {len(df):,} rows as {fmt}"
+            self.lbl_export_status.set_text(msg)
+            ui.notify(msg, type='positive')
+            self._log_perf(msg)
+
+        except Exception as ex:
+            ui.notify(f"Export failed: {str(ex)}", type='negative')
+
+    # ==========================================
+    # DEV TELEMETRY LOGS
+    # ==========================================
+    def _log_perf(self, message: str):
+        """Append log line to performance telemetry."""
+        timestamp = time.strftime('%H:%M:%S')
+        log_line = f"[{timestamp}] {message}\n"
+        self.session.perf_logs.append(log_line)
+        if self.txt_perf_log:
+            self.txt_perf_log.set_content(''.join(self.session.perf_logs[-50:]))
+            uptime = int(time.perf_counter() - self.perf_start_time)
+            if self.lbl_perf_total:
+                self.lbl_perf_total.set_text(f"Uptime: {uptime}s")
+            if self.lbl_perf_entries:
+                self.lbl_perf_entries.set_text(f"Logs: {len(self.session.perf_logs)}")
+
+
+def _copy_standalone_row_tsv(row_data):
+    """Copy standalone window row as TSV."""
+    if not row_data:
+        ui.notify('Click a cell in the row first', type='warning')
+        return
+    headers = list(row_data.keys())
+    values = [str(row_data[k]) if row_data[k] is not None else '' for k in headers]
+    tsv_text = "\t".join(headers) + "\n" + "\t".join(values)
+    try:
+        ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(tsv_text)});')
+    except Exception:
+        pass
+    ui.notify('Copied row as TSV (Excel ready)!', type='positive')
+
+
+def _copy_standalone_row_csv(row_data):
+    """Copy standalone window row as CSV."""
+    if not row_data:
+        ui.notify('Click a cell in the row first', type='warning')
+        return
+    headers = list(row_data.keys())
+    values = []
+    for k in headers:
+        v = row_data[k]
+        v_str = str(v) if v is not None else ''
+        if ',' in v_str or '"' in v_str or '\n' in v_str:
+            escaped_quote = v_str.replace('"', '""')
+            v_str = f'"{escaped_quote}"'
+        values.append(v_str)
+    csv_text = ",".join(headers) + "\n" + ",".join(values)
+    try:
+        ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(csv_text)});')
+    except Exception:
+        pass
+    ui.notify('Copied row as CSV!', type='positive')
+
+
+@ui.page('/sheet/{table_name}')
+def sheet_view(table_name: str):
+    """Standalone pop-out window view for side-by-side multi-window data analysis."""
+    ui.colors(
+        primary='#6366f1',
+        secondary='#8b5cf6',
+        accent='#06b6d4',
+        dark='#0b0f19',
+        positive='#10b981',
+        negative='#f43f5e',
+        info='#3b82f6',
+        warning='#f59e0b',
+    )
+    ui.add_head_html(STYLES)
+    ui.dark_mode(value=True)
+
+    if table_name not in GLOBAL_DATASETS:
+        with ui.column().classes('w-full h-screen items-center justify-center gap-4 p-8'):
+            ui.icon('warning', size='54px').classes('text-amber-500')
+            ui.label(f"Dataset '{table_name}' is not currently loaded in Data Studio.").classes('text-lg font-bold')
+            ui.label("Return to the main Data Studio window to load or manage datasets.").classes('text-sm text-gray-400')
+            ui.button('Go to Studio Main Window', icon='home', on_click=lambda: ui.run_javascript("window.location.href='/'")).classes('modern-btn-primary')
+        return
+
+    dataset = GLOBAL_DATASETS[table_name]
+    df = dataset['df']
+    fname = dataset['file_name']
+    fmt = dataset['format']
+
+    # Standalone Query Engine for this window
+    query_engine = SQLQueryEngine()
+    if df is not None and len(df) > 0:
+        query_engine.register_table(table_name, df)
+        query_engine.register_table('parquet_data', df)
+
+    state = {
+        'active_cell_val': None,
+        'active_cell_col': None,
+        'active_row_data': None,
+    }
+
+    # Window Header
+    with ui.header().classes('p-3 px-5 modern-card flex items-center justify-between gap-4 border-b border-gray-200 dark:border-gray-800'):
+        with ui.row().classes('items-center gap-3'):
+            with ui.element('div').classes('w-8 h-8 rounded-lg brand-gradient flex items-center justify-center'):
+                ui.icon('table_view', size='18px').classes('text-white')
+            badge_fmt_cls = 'badge-excel' if fmt == 'Excel' else ('badge-csv' if fmt == 'CSV' else 'badge-parquet')
+            ui.badge(fmt).props('rounded').classes(f"{badge_fmt_cls} text-xs font-bold")
+            display_title = dataset.get('display_name') or table_name
+            ui.label(display_title).classes('text-sm font-bold font-mono')
+            with ui.tooltip():
+                ui.label(f"Sheet: {display_title}")
+                ui.label(f"SQL Table: {table_name}")
+                ui.label(f"Original File: {fname}")
+            ui.badge('STANDALONE WINDOW', color='primary').props('rounded outline').classes('text-[9px] font-bold')
+
+        with ui.row().classes('items-center gap-2 text-xs font-mono text-gray-400'):
+            ui.badge(f"{dataset['rows']:,} rows", color='indigo').props('rounded outline').classes('text-xs font-bold')
+            ui.badge(f"{dataset['cols']} cols", color='purple').props('rounded outline').classes('text-xs font-bold')
+            ui.badge(dataset['size_str'], color='emerald').props('rounded outline').classes('text-xs font-bold')
+
+    # Main Body Container
+    with ui.column().classes('w-full h-[calc(100vh-65px)] p-4 gap-3 max-w-[1900px] mx-auto'):
+        # Formula Bar
+        with ui.element('div').classes('formula-bar-box w-full p-2.5 flex items-center gap-2 flex-wrap border border-gray-200 dark:border-gray-800'):
+            with ui.element('div').classes('w-7 h-7 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center flex-shrink-0'):
+                ui.label('fx').classes('text-sm font-black font-serif italic text-indigo-400 select-none')
+
+            txt_formula = ui.input(value=f"SELECT * FROM {table_name} LIMIT 1000;").props('dense outlined rounded clearable').classes('flex-1 min-w-[320px] font-mono text-xs')
+            badge_rows = ui.badge(f"{min(1000, dataset['rows']):,} rows", color='indigo').props('rounded outline').classes('text-[11px] font-mono')
+            badge_latency = ui.badge('⚡ 0.0 ms', color='emerald').props('rounded outline').classes('text-[11px] font-mono')
+            lbl_cell_info = ui.badge('Click cell to inspect', color='gray').props('rounded outline').classes('text-[11px] font-mono text-gray-400')
+
+            with ui.button('Copy', icon='content_copy').props('dense flat outline rounded text-xs'):
+                with ui.menu():
+                    ui.menu_item('📋 Copy Cell Value', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(str(state["active_cell_val"]))});') if state['active_cell_val'] is not None else ui.notify('Click a cell first', type='warning'))
+                    ui.menu_item('📑 Copy Row (TSV for Excel)', on_click=lambda: _copy_standalone_row_tsv(state['active_row_data']))
+                    ui.menu_item('📦 Copy Row (JSON)', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(json.dumps(state["active_row_data"], indent=2, default=str))});') if state['active_row_data'] else ui.notify('Click a cell first', type='warning'))
+                    ui.menu_item('🏷️ Copy Column Headers', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(", ".join(df.columns))});') if df is not None else None)
+
+            btn_run = ui.button('Run', icon='play_arrow').classes('modern-btn-primary text-xs px-3 py-1 font-bold')
+
+        # Grid Box
+        grid_box = ui.column().classes('w-full flex-1')
+
+        def _on_standalone_cell_click(e):
+            args = getattr(e, 'args', {})
+            val = args.get('value')
+            col = args.get('colId') or (args.get('colDef') or {}).get('field') or 'col'
+            row = args.get('data') or {}
+            row_idx = args.get('rowIndex', 0)
+            state['active_cell_val'] = val
+            state['active_cell_col'] = col
+            state['active_row_data'] = row
+            val_disp = str(val) if val is not None else 'NULL'
+            if len(val_disp) > 28:
+                val_disp = val_disp[:25] + '...'
+            lbl_cell_info.set_text(f"R{row_idx+1}:{col} = {val_disp}")
+
+        def _render_standalone_grid(data_df):
+            grid_box.clear()
+            with grid_box:
+                if data_df is None or len(data_df) == 0:
+                    ui.label('No data returned by query.').classes('text-sm text-gray-400 p-4')
+                    return
+                options = {
+                    'suppressContextMenu': True,
+                    'defaultColDef': {
+                        'sortable': True,
+                        'filter': True,
+                        'floatingFilter': True,
+                        'resizable': True,
+                        'minWidth': 110,
+                    },
+                    'rowSelection': 'single',
+                    'enableCellTextSelection': True,
+                    'pagination': True,
+                    'paginationPageSize': 50,
+                    'rowHeight': 34,
+                }
+
+                # Standalone Sheet Full Right-Click Context Menu
+                with ui.context_menu().classes('p-1 rounded-xl shadow-2xl modern-card border border-gray-200 dark:border-gray-800 text-xs min-w-[240px]'):
+                    with ui.element('div').classes('px-3 py-1.5 border-b border-gray-100 dark:border-gray-800'):
+                        ui.label('Excel++ Context Menu').classes('font-bold text-[11px] font-mono text-indigo-400 truncate')
+
+                    # Group 1: Clipboard Copying
+                    with ui.column().classes('w-full gap-0.5 py-1'):
+                        ui.menu_item('📋 Copy Cell Value', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(str(state["active_cell_val"]))});') if state['active_cell_val'] is not None else ui.notify('Click a cell first', type='warning')).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('🏷️ Copy Column Name', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(str(state["active_cell_col"]))});') if state['active_cell_col'] else None).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📑 Copy Row (TSV for Excel)', on_click=lambda: _copy_standalone_row_tsv(state['active_row_data'])).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📊 Copy Row (CSV)', on_click=lambda: _copy_standalone_row_csv(state['active_row_data'])).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📦 Copy Row (JSON)', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(json.dumps(state["active_row_data"], indent=2, default=str))});') if state['active_row_data'] else None).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                        ui.menu_item('📑 Copy All Column Headers', on_click=lambda: ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(", ".join(df.columns))});') if df is not None else None).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+
+                    ui.separator().classes('my-0.5')
+
+                    # Group 2: Excel Instant Filter & Sort Actions
+                    with ui.column().classes('w-full gap-0.5 py-1'):
+                        def _st_filter():
+                            col, val = state['active_cell_col'], state['active_cell_val']
+                            if not col:
+                                return
+                            if val is None:
+                                where = f'"{col}" IS NULL'
+                            elif isinstance(val, (int, float)):
+                                where = f'"{col}" = {val}'
+                            else:
+                                esc = str(val).replace("'", "''")
+                                where = f'"{col}" = \'{esc}\''
+                            txt_formula.value = f'SELECT * FROM {table_name} WHERE {where} LIMIT 1000;'
+                            _run_standalone_query()
+                        ui.menu_item('🔍 Filter by this Cell Value', on_click=_st_filter).classes('text-xs text-indigo-500 font-semibold hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+
+                        def _st_exclude():
+                            col, val = state['active_cell_col'], state['active_cell_val']
+                            if not col:
+                                return
+                            if val is None:
+                                where = f'"{col}" IS NOT NULL'
+                            elif isinstance(val, (int, float)):
+                                where = f'"{col}" != {val}'
+                            else:
+                                esc = str(val).replace("'", "''")
+                                where = f'"{col}" != \'{esc}\''
+                            txt_formula.value = f'SELECT * FROM {table_name} WHERE {where} LIMIT 1000;'
+                            _run_standalone_query()
+                        ui.menu_item('🚫 Exclude this Cell Value', on_click=_st_exclude).classes('text-xs text-rose-500 font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded px-2.5 py-1')
+
+                        def _st_sort(asc):
+                            col = state['active_cell_col']
+                            if not col: return
+                            txt_formula.value = f'SELECT * FROM {table_name} ORDER BY "{col}" {"ASC" if asc else "DESC"} LIMIT 1000;'
+                            _run_standalone_query()
+                        ui.menu_item('📈 Sort Ascending by Column', on_click=lambda: _st_sort(True)).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                        ui.menu_item('📉 Sort Descending by Column', on_click=lambda: _st_sort(False)).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+                        def _st_reset():
+                            txt_formula.value = f'SELECT * FROM {table_name} LIMIT 1000;'
+                            _run_standalone_query()
+                        ui.menu_item('↺ Clear Filter & Show All', on_click=_st_reset).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+                grid = ui.aggrid.from_polars(data_df, options=options)
+                grid.classes('w-full h-full ag-theme-quartz-dark')
+                grid.on('cellClicked', _on_standalone_cell_click)
+                grid.on('cellContextMenu', _on_standalone_cell_click)
+
+        def _run_standalone_query():
+            q = (txt_formula.value or '').strip()
+            if not q:
+                return
+            try:
+                t0 = time.perf_counter()
+                res = query_engine.execute(q)
+                dt_ms = (time.perf_counter() - t0) * 1000
+                badge_rows.set_text(f"{len(res):,} / {dataset['rows']:,} rows")
+                badge_latency.set_text(f"⚡ {dt_ms:.1f} ms")
+                _render_standalone_grid(res)
+            except Exception as ex:
+                ui.notify(f"Query error: {str(ex)}", type='negative')
+
+        btn_run.on('click', _run_standalone_query)
+        txt_formula.on('keydown.enter', _run_standalone_query)
+
+        _render_standalone_grid(df.head(1000) if df is not None else None)
+
+
+@ui.page('/')
+def index():
+    """Main route handler."""
+    app_instance = DataStudioApp()
+    app_instance.start()
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    ui.run(
+        index,
+        title="Data Studio Pro (Parquet & CSV)",
+        host=config.host,
+        port=config.port,
+        favicon="📊",
+        dark=True,
+    )

@@ -1,0 +1,16 @@
+name: parquet-explorer-fast
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip>=23.0
+  - pip:
+    - nicegui>=2.0
+    - polars>=0.20
+    - pyarrow>=14.0
+    - duckdb>=0.10
+    - plotly>=5.18
+    - fastapi>=0.104
+    - uvicorn>=0.24
+    - openpyxl>=3.1

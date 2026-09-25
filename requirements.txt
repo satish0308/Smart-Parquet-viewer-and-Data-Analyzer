@@ -1,0 +1,33 @@
+# Parquet Explorer Fast - Dependencies
+# High-performance parquet file explorer with NiceGUI + Polars
+
+# Core UI Framework
+nicegui>=2.0
+
+# Data Processing (10-100x faster than pandas)
+polars>=0.20
+pyarrow>=14.0
+
+# SQL Query Engine
+duckdb>=0.10
+
+# Visualization
+plotly>=5.18
+
+# Web Server
+fastapi>=0.104
+uvicorn>=0.24
+
+# Export Support
+openpyxl>=3.1
+xlsxwriter>=3.0
+
+# Visualization dependencies
+numpy>=1.24
+
+# Optional - AI SQL Assistant
+# anthropic>=0.18
+
+# Testing
+pytest>=7.0
+pytest-asyncio>=0.21
