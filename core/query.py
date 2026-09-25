@@ -64,6 +64,10 @@ class SQLQueryEngine:
             self._conn.execute(
                 f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true);'
             )
+        elif clean_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+            self._conn.execute(
+                f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\');'
+            )
         else:
             self._conn.execute(
                 f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\');'

@@ -82,6 +82,7 @@ class ParquetEngine:
         self._file_path = file_path
         is_csv = file_path.lower().endswith(('.csv', '.tsv', '.csv.gz'))
         is_excel = file_path.lower().endswith(('.xlsx', '.xls'))
+        is_json = file_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
 
         if is_excel:
             df = pl.read_excel(file_path, engine='openpyxl')
@@ -109,6 +110,48 @@ class ParquetEngine:
                 row_groups=row_groups,
                 file_size_bytes=file_size,
                 estimated_memory_bytes=file_size * 3,
+            )
+            return self._metadata
+
+        if is_json:
+            file_size = os.path.getsize(file_path)
+            if file_path.lower().endswith(('.jsonl', '.ndjson')):
+                lf = pl.scan_ndjson(file_path)
+                schema_dict = lf.collect_schema()
+                schema = [
+                    ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                    for col, dt in schema_dict.items()
+                ]
+                try:
+                    num_rows = lf.select(pl.len()).collect().item()
+                except Exception:
+                    num_rows = 0
+            else:
+                df = pl.read_json(file_path)
+                schema = [
+                    ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                    for col, dt in df.schema.items()
+                ]
+                num_rows = len(df)
+
+            row_groups = [
+                RowGroupInfo(
+                    num_rows=num_rows,
+                    total_byte_size=file_size,
+                    columns=[{"name": c.name, "compression": "NONE", "compressed_size": file_size // max(len(schema), 1)} for c in schema]
+                )
+            ]
+            self._metadata = FileMetadata(
+                file_path=file_path,
+                num_rows=num_rows,
+                num_columns=len(schema),
+                num_row_groups=1,
+                format_version="JSON",
+                created_by="Polars JSON Engine",
+                schema=schema,
+                row_groups=row_groups,
+                file_size_bytes=file_size,
+                estimated_memory_bytes=file_size * 2,
             )
             return self._metadata
 
@@ -211,6 +254,11 @@ class ParquetEngine:
         if path.lower().endswith(('.xlsx', '.xls')):
             df = pl.read_excel(path, engine='openpyxl')
             self._lazy_frame = df.lazy()
+        elif path.lower().endswith(('.jsonl', '.ndjson')):
+            self._lazy_frame = pl.scan_ndjson(path)
+        elif path.lower().endswith('.json'):
+            df = pl.read_json(path)
+            self._lazy_frame = df.lazy()
         elif path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
             sep = '\t' if path.lower().endswith('.tsv') else ','
             self._lazy_frame = pl.scan_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True)
@@ -251,6 +299,10 @@ class ParquetEngine:
 
         if path.lower().endswith(('.xlsx', '.xls')):
             self._full_df = pl.read_excel(path, engine='openpyxl')
+        elif path.lower().endswith(('.jsonl', '.ndjson')):
+            self._full_df = pl.read_ndjson(path)
+        elif path.lower().endswith('.json'):
+            self._full_df = pl.read_json(path)
         elif path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
             sep = '\t' if path.lower().endswith('.tsv') else ','
             self._full_df = pl.read_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True)

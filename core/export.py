@@ -58,3 +58,120 @@ class ExportService:
                 return df.sample(min(n_rows, len(df)), seed=42)
             case _:
                 return df
+
+    @staticmethod
+    def to_jupyter_notebook(table_name: str, file_path: str, query: str) -> str:
+        """Generate a ready-to-run Jupyter Notebook (.ipynb) with DuckDB and Polars setup."""
+        import json
+        escaped_path = file_path.replace('\\', '/')
+        is_csv = escaped_path.lower().endswith(('.csv', '.tsv', '.csv.gz'))
+        is_json = escaped_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
+
+        if is_csv:
+            reader = f"read_csv_auto('{escaped_path}')"
+        elif is_json:
+            reader = f"read_json_auto('{escaped_path}')"
+        else:
+            reader = f"read_parquet('{escaped_path}')"
+
+        notebook = {
+            "cells": [
+                {
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": [
+                        f"# Data Studio Pro Analysis: `{table_name}`\n\n",
+                        f"Auto-generated notebook for table `{table_name}` from source file:\n",
+                        f"`{file_path}`"
+                    ]
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {},
+                    "outputs": [],
+                    "source": [
+                        "# 1. Initialize DuckDB & Polars Engine\n",
+                        "import duckdb\n",
+                        "import polars as pl\n\n",
+                        "con = duckdb.connect()\n",
+                        f"con.execute(\"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM {reader};\\n\")\n",
+                        f"print(\"Registered view '{table_name}' in DuckDB.\")"
+                    ]
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {},
+                    "outputs": [],
+                    "source": [
+                        "# 2. Execute Query into Polars DataFrame\n",
+                        f"query = \"\"\"{query.strip()}\"\"\"\n",
+                        "df = pl.from_arrow(con.execute(query).to_arrow_table())\n",
+                        "print(f\"Loaded {len(df):,} rows x {len(df.columns)} columns.\")\n",
+                        "df.head(20)"
+                    ]
+                },
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "metadata": {},
+                    "outputs": [],
+                    "source": [
+                        "# 3. Inspect Schema and Summary Statistics\n",
+                        "df.glimpse()"
+                    ]
+                }
+            ],
+            "metadata": {
+                "kernelspec": {
+                    "display_name": "Python 3",
+                    "language": "python",
+                    "name": "python3"
+                },
+                "language_info": {
+                    "name": "python",
+                    "version": "3.11"
+                }
+            },
+            "nbformat": 4,
+            "nbformat_minor": 4
+        }
+        return json.dumps(notebook, indent=2)
+
+    @staticmethod
+    def to_python_script(table_name: str, file_path: str, query: str) -> str:
+        """Generate a standalone Python script (.py) using DuckDB and Polars."""
+        escaped_path = file_path.replace('\\', '/')
+        is_csv = escaped_path.lower().endswith(('.csv', '.tsv', '.csv.gz'))
+        is_json = escaped_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
+
+        if is_csv:
+            reader = f"read_csv_auto('{escaped_path}')"
+        elif is_json:
+            reader = f"read_json_auto('{escaped_path}')"
+        else:
+            reader = f"read_parquet('{escaped_path}')"
+
+        return f'''"""
+Data Studio Pro Generated Script
+Table: {table_name}
+Source File: {file_path}
+"""
+
+import duckdb
+import polars as pl
+
+# 1. Connect and register view
+con = duckdb.connect()
+con.execute("CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM {reader};")
+
+# 2. Execute query
+query = """{query.strip()}"""
+print(f"Executing: {{query}}")
+result_arrow = con.execute(query).to_arrow_table()
+df = pl.from_arrow(result_arrow)
+
+print(f"Retrieved shape: {{df.shape}}")
+print(df.head(20))
+'''

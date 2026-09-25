@@ -18,6 +18,7 @@ import polars as pl
 from config import config
 from core.engine import ParquetEngine, FileMetadata
 from core.query import SQLQueryEngine
+from core.quality import DataQualityAuditor, QualityReport
 from core.profiler import ColumnProfiler
 from core.viz import ChartDataBuilder
 from core.export import ExportService
@@ -36,7 +37,7 @@ GLOBAL_DATASETS: dict[str, dict] = {}
 def sanitize_table_name(name_or_filename: str) -> str:
     """Create a safe SQL identifier from a filename or user-provided alias."""
     raw = str(name_or_filename).strip()
-    for ext in ('.snappy.parquet', '.parquet', '.csv.gz', '.csv', '.tsv', '.xlsx', '.xls', '.pq'):
+    for ext in ('.snappy.parquet', '.parquet', '.csv.gz', '.csv', '.tsv', '.xlsx', '.xls', '.pq', '.jsonl', '.ndjson', '.json'):
         if raw.lower().endswith(ext):
             raw = raw[:-len(ext)]
             break
@@ -115,6 +116,27 @@ class DataStudioApp:
         self.compact_mode: bool = False
         self.ctx_menu = None
         self.lbl_ctx_cell_info = None
+
+        # Column Pinning & Live Grid Aggregations
+        self.pinned_columns: dict[str, str] = {}
+        self.lbl_grid_stat_cell = None
+        self.lbl_grid_stat_count = None
+        self.lbl_grid_stat_sum = None
+        self.lbl_grid_stat_avg = None
+        self.lbl_grid_stat_min = None
+        self.lbl_grid_stat_max = None
+
+        # SQL Studio History, Templates & Reconciliation Diff
+        self.query_history: list[dict] = []
+        self.container_sql_history = None
+        self.cmb_sql_templates = None
+        self.cmb_diff_t1 = None
+        self.cmb_diff_t2 = None
+        self.container_diff_results = None
+
+        # Data Quality & Health Scorecard refs
+        self.quality_report: Optional[QualityReport] = None
+        self.container_quality_results = None
 
         # Page Containers
         self.pages: dict[str, ui.column] = {}
@@ -234,13 +256,14 @@ class DataStudioApp:
                 # Navigation Menu Items
                 with ui.column().classes('w-full gap-0.5'):
                     self._create_nav_item("catalog", "Data Catalog", "inventory_2", "Import & manage datasets")
-                    self._create_nav_item("explorer", "Data Explorer", "table_chart", "Virtual table preview & search")
-                    self._create_nav_item("sql", "SQL Studio", "terminal", "DuckDB cross-table joins")
+                    self._create_nav_item("explorer", "Excel++ Studio", "table_chart", "Virtual table preview & search")
+                    self._create_nav_item("quality", "Data Quality & Health", "verified", "Automated audits, anomalies & scores")
+                    self._create_nav_item("sql", "SQL Studio", "terminal", "DuckDB queries, history & templates")
                     self._create_nav_item("visualize", "Visualizations", "insights", "Interactive Plotly charts")
                     self._create_nav_item("profiler", "Column Profiler", "bar_chart", "SIMD statistics & distributions")
                     self._create_nav_item("schema", "Schema & Types", "account_tree", "Arrow & Polars data types")
                     self._create_nav_item("row_groups", "Row Groups", "layers", "Physical storage & compression")
-                    self._create_nav_item("export", "Export Center", "file_download", "Multi-format data export")
+                    self._create_nav_item("export", "Export Center", "file_download", "Multi-format data export & notebooks")
                     self._create_nav_item("telemetry", "Telemetry & Logs", "speed", "Performance metrics")
 
             # Bottom: System Info
@@ -443,13 +466,14 @@ class DataStudioApp:
         # Update Breadcrumb / Title
         titles = {
             "catalog": "Data Catalog & Ingestion",
-            "explorer": "Data Explorer & Grid Preview",
-            "sql": "DuckDB SQL Studio (Cross-Table Joins)",
+            "explorer": "Excel++ Studio & AG Grid",
+            "quality": "Automated Data Quality & Health Scorecard",
+            "sql": "DuckDB Multi-Table SQL Studio",
             "visualize": "Visualizations & Plotly Studio",
             "profiler": "Column Profiler & Distributions",
             "schema": "Schema Inspector & Arrow Types",
             "row_groups": "Row Groups & Physical Layout",
-            "export": "Export Center",
+            "export": "Export Center & Jupyter Notebooks",
             "telemetry": "Telemetry & Performance Logs",
         }
         if self.lbl_page_title:
@@ -519,7 +543,12 @@ class DataStudioApp:
             with self.pages['explorer']:
                 self._render_explorer_page()
 
-            # PAGE 3: DUCKDB SQL STUDIO
+            # PAGE 3: DATA QUALITY & HEALTH SCORECARD
+            self.pages['quality'] = ui.column().classes('w-full gap-5')
+            with self.pages['quality']:
+                self._render_quality_page()
+
+            # PAGE 4: DUCKDB SQL STUDIO
             self.pages['sql'] = ui.column().classes('w-full gap-5')
             with self.pages['sql']:
                 self._render_sql_page()
@@ -702,7 +731,8 @@ class DataStudioApp:
                 card_cls = 'dataset-item dataset-item-active' if is_active else 'dataset-item'
                 is_csv = (d['format'] == 'CSV')
                 is_excel = (d['format'] == 'Excel')
-                badge_fmt_cls = 'badge-excel' if is_excel else ('badge-csv' if is_csv else 'badge-parquet')
+                is_json = (d['format'] == 'JSON')
+                badge_fmt_cls = 'badge-excel' if is_excel else ('badge-csv' if is_csv else ('badge-json' if is_json else 'badge-parquet'))
 
                 with ui.element('div').classes(f"{card_cls} flex flex-col justify-between gap-3 min-w-0 overflow-hidden"):
                     # Card Header
@@ -818,7 +848,7 @@ class DataStudioApp:
             ui.notify(f'Path does not exist: {raw_path}', type='negative')
             return
 
-        valid_exts = ('.parquet', '.pq', '.snappy.parquet', '.csv', '.tsv', '.csv.gz', '.xlsx', '.xls')
+        valid_exts = ('.parquet', '.pq', '.snappy.parquet', '.csv', '.tsv', '.csv.gz', '.xlsx', '.xls', '.json', '.jsonl', '.ndjson')
 
         custom_alias = None
         if hasattr(self, 'txt_scan_alias') and self.txt_scan_alias and self.txt_scan_alias.value:
@@ -826,7 +856,7 @@ class DataStudioApp:
 
         if p.is_file():
             if not p.name.lower().endswith(valid_exts):
-                ui.notify('Supported formats are .parquet, .csv, and .xlsx', type='warning')
+                ui.notify('Supported formats are .parquet, .csv, .json, and .xlsx', type='warning')
                 return
             self.load_dataset_file(str(p), custom_table_name=custom_alias)
             if hasattr(self, 'txt_scan_alias') and self.txt_scan_alias:
@@ -888,7 +918,8 @@ class DataStudioApp:
         fname = os.path.basename(file_path)
         is_excel = fname.lower().endswith(('.xlsx', '.xls'))
         is_csv = fname.lower().endswith(('.csv', '.tsv', '.csv.gz'))
-        fmt_name = "Excel" if is_excel else ("CSV" if is_csv else "Parquet")
+        is_json = fname.lower().endswith(('.json', '.jsonl', '.ndjson'))
+        fmt_name = "Excel" if is_excel else ("CSV" if is_csv else ("JSON" if is_json else "Parquet"))
 
         # 1. Base table name and display name
         if custom_table_name and custom_table_name.strip():
@@ -1398,6 +1429,8 @@ class DataStudioApp:
                 }
                 if is_numeric:
                     col_def['type'] = 'numericColumn'
+                if col in self.pinned_columns:
+                    col_def['pinned'] = self.pinned_columns[col]
                 col_defs.append(col_def)
 
             options = {
@@ -1425,7 +1458,7 @@ class DataStudioApp:
                 with ui.element('div').classes('px-3 py-1.5 border-b border-gray-100 dark:border-gray-800'):
                     self.lbl_ctx_cell_info = ui.label('Excel++ Context Menu').classes('font-bold text-[11px] font-mono text-indigo-400 truncate')
 
-                # Group 1: Clipboard Copying
+                # Group 1: Clipboard & Notebook Exports
                 with ui.column().classes('w-full gap-0.5 py-1'):
                     ui.menu_item('📋 Copy Cell Value', on_click=self._copy_active_cell).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
                     ui.menu_item('🏷️ Copy Column Name', on_click=self._copy_context_column_name).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
@@ -1433,6 +1466,8 @@ class DataStudioApp:
                     ui.menu_item('📊 Copy Row (CSV)', on_click=self._copy_active_row_csv).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
                     ui.menu_item('📦 Copy Row (JSON)', on_click=self._copy_active_row_json).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
                     ui.menu_item('📑 Copy All Column Headers', on_click=self._copy_column_names).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📓 Export to Jupyter Notebook', on_click=self._export_active_to_jupyter).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('🐍 Export to Python Script', on_click=self._export_active_to_python).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
 
                 ui.separator().classes('my-0.5')
 
@@ -1446,7 +1481,16 @@ class DataStudioApp:
 
                 ui.separator().classes('my-0.5')
 
-                # Group 3: Column Projection, Rename & Window
+                # Group 3: Column Pinning & Sizing
+                with ui.column().classes('w-full gap-0.5 py-1'):
+                    ui.menu_item('📌 Pin Column Left', on_click=lambda: self._pin_active_column('left')).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('📌 Pin Column Right', on_click=lambda: self._pin_active_column('right')).classes('text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded px-2.5 py-1')
+                    ui.menu_item('🔓 Unpin Column', on_click=self._unpin_active_column).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+                    ui.menu_item('↔️ Auto-Fit Columns', on_click=self._autofit_columns).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
+
+                ui.separator().classes('my-0.5')
+
+                # Group 4: Column Projection, Rename & Window
                 with ui.column().classes('w-full gap-0.5 py-1'):
                     ui.menu_item('✏️ Rename Table / Set Alias', on_click=lambda: self.open_rename_dialog()).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
                     ui.menu_item('⚙️ Toggle Projection Drawer', on_click=lambda: self.right_drawer.toggle()).classes('text-xs hover:bg-gray-100 dark:hover:bg-gray-800 rounded px-2.5 py-1')
@@ -1454,10 +1498,22 @@ class DataStudioApp:
 
             theme_class = 'ag-theme-quartz-dark compact-grid' if self.compact_mode else 'ag-theme-quartz-dark'
             grid = ui.aggrid.from_polars(df, options=options)
-            grid.classes(f'w-full h-[calc(100vh-270px)] {theme_class}')
+            grid.classes(f'w-full h-[calc(100vh-310px)] {theme_class}')
             grid.on('cellClicked', self._on_cell_clicked)
             grid.on('cellContextMenu', self._on_cell_context_menu)
             self.grid_explorer = grid
+
+            # Live Bottom Aggregation Bar
+            with ui.element('div').classes('w-full mt-1.5 p-2 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-3 text-xs flex-wrap font-mono shadow-sm'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.icon('calculate', size='16px').classes('text-indigo-500')
+                    self.lbl_grid_stat_cell = ui.label('Click any cell to compute live column aggregations').classes('text-gray-400 font-semibold')
+                with ui.row().classes('items-center gap-2 flex-wrap'):
+                    self.lbl_grid_stat_count = ui.badge('COUNT: -', color='indigo').props('rounded outline').classes('text-[11px]')
+                    self.lbl_grid_stat_sum = ui.badge('SUM: -', color='emerald').props('rounded outline').classes('text-[11px]')
+                    self.lbl_grid_stat_avg = ui.badge('AVG: -', color='purple').props('rounded outline').classes('text-[11px]')
+                    self.lbl_grid_stat_min = ui.badge('MIN: -', color='blue').props('rounded outline').classes('text-[11px]')
+                    self.lbl_grid_stat_max = ui.badge('MAX: -', color='rose').props('rounded outline').classes('text-[11px]')
 
     def _run_formula_query(self):
         """Execute SQL query from top formula bar and update AG Grid."""
@@ -1505,7 +1561,7 @@ class DataStudioApp:
         self._run_formula_query()
 
     def _on_cell_clicked(self, e):
-        """Track selected cell and display in formula bar / status."""
+        """Track selected cell, update formula bar, and compute live column aggregations."""
         args = getattr(e, 'args', {})
         if not isinstance(args, dict):
             return
@@ -1517,12 +1573,15 @@ class DataStudioApp:
         self.active_cell_value = val
         self.active_cell_col = col
         self.active_row_data = row
+        self.active_row_index = row_idx
 
         if self.lbl_selected_cell_info:
             val_display = str(val) if val is not None else "NULL"
             if len(val_display) > 28:
                 val_display = val_display[:25] + "..."
             self.lbl_selected_cell_info.set_text(f"R{row_idx + 1}:{col} = {val_display}")
+
+        self._update_column_aggregations(col)
 
     def _on_cell_context_menu(self, e):
         """Track right-clicked cell and update context menu details."""
@@ -1546,6 +1605,8 @@ class DataStudioApp:
             self.lbl_ctx_cell_info.set_text(f"Cell: [{col}] = {val_display}")
         if self.lbl_selected_cell_info:
             self.lbl_selected_cell_info.set_text(f"R{row_idx + 1}:{col} = {val_display}")
+
+        self._update_column_aggregations(col)
 
     def _copy_context_column_name(self):
         """Copy the column name of the active cell."""
@@ -1734,8 +1795,278 @@ class DataStudioApp:
         except Exception:
             pass
 
+    def _update_column_aggregations(self, col: str):
+        """Compute live column aggregations for the status bar."""
+        if not col or not self.lbl_grid_stat_cell:
+            return
+        df = self.current_df
+        if df is None or col not in df.columns:
+            return
+
+        try:
+            series = df[col]
+            dt = str(series.dtype).lower()
+            is_numeric = any(n in dt for n in ('int', 'float', 'decimal', 'numeric'))
+            total_rows = len(series)
+            non_null_count = series.drop_nulls().len()
+            null_count = total_rows - non_null_count
+
+            if self.lbl_grid_stat_cell:
+                self.lbl_grid_stat_cell.set_text(f"Column: [{col}] ({series.dtype})")
+
+            if self.lbl_grid_stat_count:
+                self.lbl_grid_stat_count.set_text(f"COUNT: {non_null_count:,} ({null_count:,} null)")
+
+            if is_numeric:
+                s_sum = series.sum()
+                s_mean = series.mean()
+                s_min = series.min()
+                s_max = series.max()
+
+                sum_str = f"{s_sum:,.2f}" if isinstance(s_sum, float) else (f"{s_sum:,}" if s_sum is not None else "N/A")
+                avg_str = f"{s_mean:,.2f}" if s_mean is not None else "N/A"
+                min_str = f"{s_min:,.2f}" if isinstance(s_min, float) else (f"{s_min:,}" if s_min is not None else "N/A")
+                max_str = f"{s_max:,.2f}" if isinstance(s_max, float) else (f"{s_max:,}" if s_max is not None else "N/A")
+
+                if self.lbl_grid_stat_sum:
+                    self.lbl_grid_stat_sum.set_text(f"SUM: {sum_str}")
+                if self.lbl_grid_stat_avg:
+                    self.lbl_grid_stat_avg.set_text(f"AVG: {avg_str}")
+                if self.lbl_grid_stat_min:
+                    self.lbl_grid_stat_min.set_text(f"MIN: {min_str}")
+                if self.lbl_grid_stat_max:
+                    self.lbl_grid_stat_max.set_text(f"MAX: {max_str}")
+            else:
+                n_unique = series.n_unique()
+                min_val = str(series.drop_nulls().min())[:15] if non_null_count > 0 else "N/A"
+                max_val = str(series.drop_nulls().max())[:15] if non_null_count > 0 else "N/A"
+
+                if self.lbl_grid_stat_sum:
+                    self.lbl_grid_stat_sum.set_text(f"DISTINCT: {n_unique:,}")
+                if self.lbl_grid_stat_avg:
+                    self.lbl_grid_stat_avg.set_text(f"NULLS: {null_count:,}")
+                if self.lbl_grid_stat_min:
+                    self.lbl_grid_stat_min.set_text(f"MIN: {min_val}")
+                if self.lbl_grid_stat_max:
+                    self.lbl_grid_stat_max.set_text(f"MAX: {max_val}")
+        except Exception:
+            pass
+
+    def _pin_active_column(self, side: str = 'left'):
+        """Pin active column to left or right."""
+        col = self.active_cell_col
+        if not col:
+            ui.notify('Click a cell in the column to pin first', type='warning')
+            return
+        self.pinned_columns[col] = side
+        self._render_grid_contents()
+        ui.notify(f"Pinned column '{col}' to {side}", type='info')
+
+    def _unpin_active_column(self):
+        """Unpin active column."""
+        col = self.active_cell_col
+        if not col:
+            ui.notify('Click a cell in the column to unpin first', type='warning')
+            return
+        if col in self.pinned_columns:
+            del self.pinned_columns[col]
+            self._render_grid_contents()
+            ui.notify(f"Unpinned column '{col}'", type='info')
+        else:
+            ui.notify(f"Column '{col}' is not pinned", type='info')
+
+    def _autofit_columns(self):
+        """Auto-fit all AG Grid columns to content width."""
+        try:
+            ui.run_javascript("""
+                document.querySelectorAll('.ag-root').forEach(el => {
+                    const api = el.__agGrid?.gridOptions?.api;
+                    if (api) {
+                        api.autoSizeAllColumns();
+                    }
+                });
+            """)
+            ui.notify('Auto-fitted columns to content width', type='positive')
+        except Exception as ex:
+            ui.notify(f"Auto-fit error: {ex}", type='warning')
+
+    def _export_active_to_jupyter(self):
+        """Export current active table and formula query as Jupyter Notebook (.ipynb)."""
+        if not self.active_table:
+            ui.notify('No active table', type='warning')
+            return
+        d = self.datasets[self.active_table]
+        q = (self.txt_formula_bar.value or '').strip() if self.txt_formula_bar else f"SELECT * FROM {self.active_table} LIMIT 1000;"
+        try:
+            nb_str = ExportService.to_jupyter_notebook(self.active_table, d['file_path'], q)
+            ui.download(nb_str.encode('utf-8'), f"{self.active_table}_analysis.ipynb")
+            ui.notify(f"Generated Jupyter Notebook for '{self.active_table}'!", type='positive')
+        except Exception as ex:
+            ui.notify(f"Failed to generate notebook: {ex}", type='negative')
+
+    def _export_active_to_python(self):
+        """Export current active table and formula query as standalone Python Script (.py)."""
+        if not self.active_table:
+            ui.notify('No active table', type='warning')
+            return
+        d = self.datasets[self.active_table]
+        q = (self.txt_formula_bar.value or '').strip() if self.txt_formula_bar else f"SELECT * FROM {self.active_table} LIMIT 1000;"
+        try:
+            py_str = ExportService.to_python_script(self.active_table, d['file_path'], q)
+            ui.download(py_str.encode('utf-8'), f"{self.active_table}_etl.py")
+            ui.notify(f"Generated Python script for '{self.active_table}'!", type='positive')
+        except Exception as ex:
+            ui.notify(f"Failed to generate script: {ex}", type='negative')
+
     # ==========================================
-    # PAGE 3: DUCKDB SQL STUDIO (CROSS-TABLE)
+    # PAGE 3: AUTOMATED DATA QUALITY & HEALTH
+    # ==========================================
+    def _render_quality_page(self):
+        """Automated Data Quality & Health Scorecard powered by DuckDB pushdown audits."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                with ui.column().classes('gap-0'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('verified', size='24px').classes('text-indigo-500')
+                        ui.label('Automated Data Quality & Health Scorecard').classes('text-lg font-bold')
+                        ui.badge('DuckDB Pushdown', color='emerald').props('rounded outline').classes('text-xs font-bold')
+                    ui.label('Instant dimensional analysis across Completeness, Uniqueness, Consistency, String Hygiene & Storage').classes('text-xs text-gray-500')
+
+                with ui.row().classes('items-center gap-2'):
+                    ui.button('Run Quality Audit', icon='play_arrow', on_click=self._run_quality_audit).classes('modern-btn-primary text-xs font-bold')
+
+            # Results Container
+            self.container_quality_results = ui.column().classes('w-full gap-4')
+            with self.container_quality_results:
+                if not self.active_table:
+                    with ui.column().classes('w-full h-64 items-center justify-center gap-3 modern-card'):
+                        ui.icon('policy', size='48px').classes('text-gray-400')
+                        ui.label('No active dataset selected').classes('text-base font-bold text-gray-400')
+                        ui.label('Select or upload a dataset in Data Catalog, then click "Run Quality Audit".').classes('text-xs text-gray-500')
+                else:
+                    with ui.column().classes('w-full h-64 items-center justify-center gap-3 modern-card'):
+                        ui.icon('speed', size='48px').classes('text-indigo-400')
+                        ui.label(f"Ready to Audit '{self.active_table}'").classes('text-base font-bold')
+                        ui.label('Click "Run Quality Audit" above to analyze data quality dimensions and detect anomalies.').classes('text-xs text-gray-500')
+
+    def _run_quality_audit(self):
+        """Execute quality audit using DataQualityAuditor on active table."""
+        if not self.active_table:
+            ui.notify('No active dataset to audit', type='warning')
+            return
+
+        try:
+            auditor = DataQualityAuditor(self.session.query_engine)
+            report = auditor.audit_table(self.active_table)
+            self.quality_report = report
+            self._render_quality_dashboard(report)
+            ui.notify(f"Quality audit completed in {report.audit_duration_ms:.1f}ms! Score: {report.overall_score}% ({report.grade})", type='positive')
+            self._log_perf(f"Quality Audit: '{self.active_table}' scored {report.overall_score}% ({report.grade}) in {report.audit_duration_ms:.1f}ms")
+        except Exception as ex:
+            ui.notify(f"Audit failed: {ex}", type='negative')
+            self._log_perf(f"Quality Audit error: {ex}")
+
+    def _render_quality_dashboard(self, report: QualityReport):
+        """Render the full quality scorecard dashboard with KPIs, matrix, and drilldowns."""
+        if not self.container_quality_results:
+            return
+
+        self.container_quality_results.clear()
+        with self.container_quality_results:
+            # Score header banner
+            score_color = 'emerald' if report.overall_score >= 85 else ('amber' if report.overall_score >= 65 else 'rose')
+            with ui.card().classes('w-full p-4 modern-card gap-3 border-l-4 border-indigo-500'):
+                with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                    with ui.row().classes('items-center gap-3'):
+                        with ui.element('div').classes(f'w-14 h-14 rounded-2xl bg-{score_color}-500/10 border border-{score_color}-500/30 flex items-center justify-center flex-col'):
+                            ui.label(str(report.overall_score)).classes(f'text-xl font-black text-{score_color}-500')
+                            ui.label('SCORE').classes('text-[9px] font-bold text-gray-400')
+                        with ui.column().classes('gap-0'):
+                            with ui.row().classes('items-center gap-2'):
+                                ui.label(f"Health Scorecard: {report.table_name}").classes('text-base font-bold')
+                                ui.badge(f"Grade: {report.grade}", color=score_color).props('rounded font-bold text-xs')
+                            ui.label(f"Audited {report.total_rows:,} records across {report.total_columns} columns in {report.audit_duration_ms:.1f} ms").classes('text-xs text-gray-500 font-mono')
+
+                    with ui.row().classes('items-center gap-2'):
+                        ui.badge(f"{len(report.issues)} Issues Detected", color='rose' if report.issues else 'emerald').props('rounded outline font-bold text-xs')
+
+            # 5 Dimensional Health KPIs
+            with ui.element('div').classes('grid grid-cols-2 md:grid-cols-5 gap-3 w-full'):
+                with ui.element('div').classes('metric-box'):
+                    ui.label('COMPLETENESS').classes('text-[10px] font-bold text-gray-400')
+                    ui.label(f"{report.completeness_score}%").classes('text-xl font-black text-indigo-500')
+                    ui.label('Cell fill rate').classes('text-[10px] text-gray-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('UNIQUENESS').classes('text-[10px] font-bold text-gray-400')
+                    ui.label(f"{report.uniqueness_score}%").classes('text-xl font-black text-purple-500')
+                    ui.label('Row uniqueness').classes('text-[10px] text-gray-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('CONSISTENCY').classes('text-[10px] font-bold text-gray-400')
+                    ui.label(f"{report.consistency_score}%").classes('text-xl font-black text-emerald-500')
+                    ui.label('Outlier bounds').classes('text-[10px] text-gray-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('STRING HYGIENE').classes('text-[10px] font-bold text-gray-400')
+                    ui.label(f"{report.hygiene_score}%").classes('text-xl font-black text-amber-500')
+                    ui.label('Trim & clean strings').classes('text-[10px] text-gray-500')
+
+                with ui.element('div').classes('metric-box'):
+                    ui.label('STORAGE EFFICIENCY').classes('text-[10px] font-bold text-gray-400')
+                    ui.label(f"{report.efficiency_score}%").classes('text-xl font-black text-blue-500')
+                    ui.label('Variance & types').classes('text-[10px] text-gray-500')
+
+            # Quality Issues & Anomalies Drilldown List
+            if report.issues:
+                with ui.card().classes('w-full p-4 modern-card gap-3'):
+                    with ui.row().classes('items-center justify-between'):
+                        ui.label('Detected Quality Anomalies & Drilldown Actions').classes('text-sm font-bold text-rose-500')
+                        ui.badge(f"{len(report.issues)} anomalies", color='rose').props('outline rounded text-xs')
+
+                    for issue in report.issues:
+                        sev_color = 'rose' if issue.severity == 'HIGH' else ('amber' if issue.severity == 'MEDIUM' else 'blue')
+                        with ui.card().classes('w-full p-3 modern-card gap-2 border border-gray-200 dark:border-gray-800 hover:border-indigo-500 transition-all'):
+                            with ui.row().classes('w-full items-center justify-between flex-wrap gap-2'):
+                                with ui.row().classes('items-center gap-2'):
+                                    ui.badge(issue.severity, color=sev_color).props('rounded font-bold text-[10px]')
+                                    ui.badge(issue.dimension, color='indigo').props('outline rounded text-[10px]')
+                                    ui.label(issue.title).classes('text-xs font-bold')
+                                with ui.button('Drilldown in SQL Studio', icon='open_in_new', on_click=lambda _, q=issue.drilldown_sql: self._drilldown_quality_issue(q)).props('dense flat outline rounded size="xs"').classes('text-indigo-400 font-semibold'):
+                                    ui.tooltip('Execute drilldown inspection query in DuckDB SQL Studio')
+
+                            ui.label(issue.description).classes('text-xs text-gray-400')
+                            with ui.element('div').classes('w-full p-2 rounded bg-gray-900 font-mono text-[11px] text-gray-300 overflow-x-auto'):
+                                ui.label(issue.drilldown_sql)
+
+            # Column-by-Column Health Matrix
+            if report.column_health:
+                with ui.card().classes('w-full p-4 modern-card gap-3'):
+                    ui.label('Column Quality Matrix').classes('text-sm font-bold')
+                    matrix_cols = [
+                        {'name': 'column', 'label': 'Column Name', 'field': 'column', 'align': 'left', 'sortable': True},
+                        {'name': 'dtype', 'label': 'Type', 'field': 'dtype', 'align': 'left'},
+                        {'name': 'null_pct', 'label': 'Null %', 'field': 'null_pct', 'align': 'right', 'sortable': True},
+                        {'name': 'null_count', 'label': 'Null Count', 'field': 'null_count', 'align': 'right'},
+                        {'name': 'unique_pct', 'label': 'Unique %', 'field': 'unique_pct', 'align': 'right', 'sortable': True},
+                        {'name': 'health_score', 'label': 'Health (0-100)', 'field': 'health_score', 'align': 'right', 'sortable': True},
+                        {'name': 'status', 'label': 'Status', 'field': 'status', 'align': 'center'}
+                    ]
+                    ui.table(
+                        columns=matrix_cols,
+                        rows=report.column_health,
+                        pagination={'rowsPerPage': 25}
+                    ).classes('w-full').props('flat bordered dense separator="cell"')
+
+    def _drilldown_quality_issue(self, sql_query: str):
+        """Navigate to SQL Studio and execute the drilldown query."""
+        self.navigate_to('sql')
+        if self.txt_sql_query:
+            self.txt_sql_query.value = sql_query
+        self._run_sql_query()
+
+    # ==========================================
+    # PAGE 4: DUCKDB SQL STUDIO (CROSS-TABLE)
     # ==========================================
     def _render_sql_page(self):
         """Dedicated SQL Studio workspace powered by DuckDB over all registered DataFrames."""
@@ -1746,18 +2077,23 @@ class DataStudioApp:
                     with ui.row().classes('items-center gap-2'):
                         ui.label('DuckDB Multi-Table SQL Studio').classes('text-lg font-bold')
                         ui.badge('Cross-Format SQL', color='emerald').props('rounded outline').classes('text-xs font-bold')
-                    ui.label('Query and JOIN any combination of loaded Parquet and CSV files in memory').classes('text-xs text-gray-500')
+                    ui.label('Query and JOIN any combination of loaded Parquet, CSV, JSON and Excel files in memory').classes('text-xs text-gray-500')
 
-                # Quick Multi-Table Action Buttons
+                # Quick Multi-Table Action Buttons + Templates
                 with ui.row().classes('items-center gap-1.5 flex-wrap'):
                     ui.button('SELECT * LIMIT 50', on_click=lambda: self._set_sql("SELECT * FROM parquet_data LIMIT 50;")).props('dense flat outline rounded').classes('text-xs')
                     ui.button('Generate Parquet + CSV JOIN', icon='hub', on_click=self._generate_join_snippet).props('dense flat outline rounded text-secondary').classes('text-xs font-semibold')
                     ui.button('UNION ALL Tables', icon='merge', on_click=self._generate_union_snippet).props('dense flat outline rounded text-accent').classes('text-xs font-semibold')
+                    self.cmb_sql_templates = ui.select(
+                        ['-- SQL Query Templates --', 'Duplicate Key Check', 'Null Summary per Column', 'Top 10 Breakdown', 'Percentiles & Outliers', 'Distinct Values Sample'],
+                        value='-- SQL Query Templates --',
+                        on_change=lambda e: self._apply_sql_template(e.value)
+                    ).props('dense outlined rounded').classes('w-56 text-xs')
 
             # Available SQL Tables Pills Bar
             with ui.card().classes('w-full p-2.5 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-1'):
                 with ui.row().classes('w-full items-center justify-between text-xs'):
-                    ui.label('AVAILABLE TABLES IN DUCKDB (PARQUET & CSV):').classes('font-bold text-gray-400 tracking-wider text-[11px]')
+                    ui.label('AVAILABLE TABLES IN DUCKDB (PARQUET, CSV & JSON):').classes('font-bold text-gray-400 tracking-wider text-[11px]')
                     ui.label('Click any table pill to insert template query').classes('text-gray-400')
                 self.container_sql_tables_bar = ui.row().classes('w-full items-center gap-2 flex-wrap mt-1')
                 self._update_sql_tables_bar()
@@ -1786,12 +2122,30 @@ class DataStudioApp:
 
                     ui.button('Save as Temp Table', icon='save', on_click=self._save_sql_as_temp).props('flat dense text-primary').classes('text-xs font-semibold')
 
+            # Recent Query History Expansion
+            with ui.expansion('Recent Query History', icon='history').classes('w-full rounded-xl bg-gray-50/50 dark:bg-gray-900/50 border border-gray-200 dark:border-gray-800 text-xs'):
+                self.container_sql_history = ui.row().classes('w-full items-center gap-2 flex-wrap p-2')
+                self._render_sql_history()
+
             # SQL Results Table
             self.datatable_sql = ui.table(
                 columns=[],
                 rows=[],
                 pagination={'rowsPerPage': 50}
             ).classes('w-full').props('flat bordered dense separator="cell"')
+
+            # Cross-Table Reconciliation & Diff Tool
+            with ui.expansion('Cross-Table Reconciliation & Diff Tool', icon='compare_arrows').classes('w-full modern-card border border-gray-200 dark:border-gray-800 text-xs mt-3'):
+                with ui.column().classes('w-full p-4 gap-3'):
+                    ui.label('Compare any two loaded tables side-by-side to identify key mismatches, missing rows, and schema drift.').classes('text-xs text-gray-500')
+                    with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                        tbl_opts = [t for t in self.session.query_engine.get_tables() if t != 'parquet_data']
+                        self.cmb_diff_t1 = ui.select(tbl_opts, value=tbl_opts[0] if tbl_opts else None, label='Base Table (T1)').props('dense outlined rounded').classes('w-52 text-xs')
+                        self.cmb_diff_t2 = ui.select(tbl_opts, value=tbl_opts[1] if len(tbl_opts) > 1 else (tbl_opts[0] if tbl_opts else None), label='Compare Table (T2)').props('dense outlined rounded').classes('w-52 text-xs')
+                        self.txt_diff_key = ui.input(label='Common Key Column', placeholder='e.g. id or code').props('dense outlined rounded').classes('w-52 text-xs')
+                        ui.button('Run Reconciliation', icon='analytics', on_click=self._run_table_reconciliation).classes('modern-btn-primary text-xs font-bold')
+
+                    self.container_diff_results = ui.column().classes('w-full gap-2 mt-2')
 
     # ==========================================
     # PAGE 4: VISUALIZATIONS (PLOTLY)
@@ -1890,7 +2244,7 @@ class DataStudioApp:
                 ui.label('Export Center').classes('text-lg font-bold')
                 ui.label('Export active dataset or filtered subsets into multiple formats (convert CSV to Parquet or vice-versa!)').classes('text-xs text-gray-500')
 
-            with ui.element('div').classes('grid grid-cols-1 md:grid-cols-4 gap-4'):
+            with ui.element('div').classes('grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4'):
                 # CSV Card
                 with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
                     with ui.row().classes('items-center gap-2'):
@@ -1922,6 +2276,22 @@ class DataStudioApp:
                         ui.label('Parquet Format').classes('font-bold text-base')
                     ui.label('Columnar Snappy-compressed binary file with schema preservation.').classes('text-xs text-gray-500')
                     ui.button('Download Parquet', icon='file_download', on_click=lambda: self._trigger_export('Parquet')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+                # Jupyter Notebook Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('menu_book', size='22px').classes('text-orange-500')
+                        ui.label('Jupyter (.ipynb)').classes('font-bold text-base')
+                    ui.label('Interactive Python notebook pre-configured with DuckDB SQL view and Polars.').classes('text-xs text-gray-500')
+                    ui.button('Download Notebook', icon='file_download', on_click=lambda: self._trigger_export('Jupyter')).props('flat dense').classes('brand-badge font-bold text-xs')
+
+                # Python ETL Script Card
+                with ui.element('div').classes('metric-box flex flex-col justify-between gap-3'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('terminal', size='22px').classes('text-blue-500')
+                        ui.label('Python Script (.py)').classes('font-bold text-base')
+                    ui.label('Self-contained Python script to load, query, and transform datasets with zero setup.').classes('text-xs text-gray-500')
+                    ui.button('Download Script', icon='file_download', on_click=lambda: self._trigger_export('Python')).props('flat dense').classes('brand-badge font-bold text-xs')
 
             self.lbl_export_status = ui.label('').classes('text-xs font-semibold text-emerald-500')
 
@@ -2114,7 +2484,16 @@ class DataStudioApp:
     # SQL STUDIO ACTIONS
     # ==========================================
     def _update_sql_tables_bar(self):
-        """Update available tables pill bar in SQL Studio."""
+        """Update available tables pill bar in SQL Studio and diff selectors."""
+        if hasattr(self, 'cmb_diff_t1') and self.cmb_diff_t1 and hasattr(self, 'cmb_diff_t2') and self.cmb_diff_t2:
+            tbl_opts = [t for t in self.session.query_engine.get_tables() if t != 'parquet_data']
+            self.cmb_diff_t1.set_options(tbl_opts)
+            self.cmb_diff_t2.set_options(tbl_opts)
+            if tbl_opts and not self.cmb_diff_t1.value:
+                self.cmb_diff_t1.value = tbl_opts[0]
+            if len(tbl_opts) > 1 and not self.cmb_diff_t2.value:
+                self.cmb_diff_t2.value = tbl_opts[1]
+
         if not self.container_sql_tables_bar:
             return
 
@@ -2122,7 +2501,7 @@ class DataStudioApp:
         with self.container_sql_tables_bar:
             tables = self.session.query_engine.get_tables()
             if not tables:
-                ui.label('No tables registered yet. Add a Parquet or CSV file in Data Catalog.').classes('text-xs text-gray-400')
+                ui.label('No tables registered yet. Add a Parquet, CSV, or JSON file in Data Catalog.').classes('text-xs text-gray-400')
                 return
 
             for tbl in tables:
@@ -2142,6 +2521,126 @@ class DataStudioApp:
                         with ui.button(icon='edit', on_click=lambda _, t=tbl: self.open_rename_dialog(t)).props('flat round dense size="xs"').classes('text-gray-400 hover:text-indigo-400'):
                             ui.tooltip(f"Rename SQL Table '{tbl}'")
                     p.on('click', lambda _, t=tbl: self._set_sql(f"SELECT * FROM {t} LIMIT 50;"))
+
+    def _render_sql_history(self):
+        """Render recent executed SQL queries in pill format."""
+        if not self.container_sql_history:
+            return
+        self.container_sql_history.clear()
+        with self.container_sql_history:
+            if not self.query_history:
+                ui.label('No queries executed in this session yet. Run a query above to see history.').classes('text-xs text-gray-400 italic')
+                return
+            for item in self.query_history[:10]:
+                q_text = item['query']
+                q_disp = q_text[:35] + '...' if len(q_text) > 38 else q_text
+                with ui.element('div').classes('px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 flex items-center gap-1.5 cursor-pointer hover:border-indigo-500 transition-all') as p:
+                    ui.icon('history', size='13px').classes('text-indigo-400')
+                    ui.label(q_disp).classes('font-mono text-[11px] text-gray-300')
+                    ui.badge(f"{item['rows']}r", color='indigo').props('rounded outline text-[9px]')
+                    ui.badge(f"{item['elapsed_ms']:.0f}ms", color='emerald').props('rounded outline text-[9px]')
+                    p.on('click', lambda _, q=q_text: self._set_sql(q))
+
+    def _apply_sql_template(self, template_name: str):
+        """Apply a selected query template for active table."""
+        if not template_name or template_name.startswith('--') or not self.active_table:
+            return
+        tbl = self.active_table
+        df = self.current_df
+        cols = list(df.columns) if df is not None else ["*"]
+        c1 = cols[0] if cols else "id"
+
+        templates = {
+            'Duplicate Key Check': f'SELECT "{c1}", COUNT(*) AS cnt FROM "{tbl}" GROUP BY "{c1}" HAVING COUNT(*) > 1 ORDER BY cnt DESC LIMIT 100;',
+            'Null Summary per Column': f'SELECT {", ".join([f"COUNT(CASE WHEN {chr(34)}{c}{chr(34)} IS NULL THEN 1 END) AS {c}_nulls" for c in cols[:6]])} FROM "{tbl}";',
+            'Top 10 Breakdown': f'SELECT "{c1}", COUNT(*) AS count, ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM "{tbl}"), 2) AS pct FROM "{tbl}" GROUP BY "{c1}" ORDER BY count DESC LIMIT 10;',
+            'Percentiles & Outliers': f'SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY "{c1}") AS q1, PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "{c1}") AS median, PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY "{c1}") AS q3 FROM "{tbl}";',
+            'Distinct Values Sample': f'SELECT DISTINCT "{c1}" FROM "{tbl}" LIMIT 50;',
+        }
+        sql = templates.get(template_name)
+        if sql:
+            self._set_sql(sql)
+            ui.notify(f"Applied template: '{template_name}'", type='info')
+
+    def _run_table_reconciliation(self):
+        """Run cross-table diff query comparing T1 and T2."""
+        if not self.cmb_diff_t1 or not self.cmb_diff_t2:
+            return
+        t1 = self.cmb_diff_t1.value
+        t2 = self.cmb_diff_t2.value
+        key = (self.txt_diff_key.value or '').strip() if self.txt_diff_key else ''
+
+        if not t1 or not t2:
+            ui.notify('Select two tables to compare', type='warning')
+            return
+
+        if t1 == t2:
+            ui.notify('Select two different tables to compare', type='warning')
+            return
+
+        try:
+            t0 = time.perf_counter()
+            info1 = self.session.query_engine.get_table_info(t1)
+            info2 = self.session.query_engine.get_table_info(t2)
+            cols1 = set(info1['dtypes'].keys())
+            cols2 = set(info2['dtypes'].keys())
+            common_cols = list(cols1.intersection(cols2))
+            only_in_1 = cols1 - cols2
+            only_in_2 = cols2 - cols1
+
+            if not key:
+                key = common_cols[0] if common_cols else None
+
+            if not key:
+                ui.notify('No common columns found between selected tables', type='warning')
+                return
+
+            diff_query = f'''
+                SELECT
+                    COUNT(CASE WHEN t1."{key}" IS NOT NULL AND t2."{key}" IS NOT NULL THEN 1 END) AS match_count,
+                    COUNT(CASE WHEN t1."{key}" IS NOT NULL AND t2."{key}" IS NULL THEN 1 END) AS only_in_t1_count,
+                    COUNT(CASE WHEN t1."{key}" IS NULL AND t2."{key}" IS NOT NULL THEN 1 END) AS only_in_t2_count
+                FROM "{t1}" t1
+                FULL OUTER JOIN "{t2}" t2 ON t1."{key}" = t2."{key}"
+            '''
+            res = self.session.query_engine.execute(diff_query)
+            match_cnt = int(res['match_count'][0])
+            only_t1_cnt = int(res['only_in_t1_count'][0])
+            only_t2_cnt = int(res['only_in_t2_count'][0])
+            duration_ms = (time.perf_counter() - t0) * 1000
+
+            self.container_diff_results.clear()
+            with self.container_diff_results:
+                with ui.row().classes('w-full items-center justify-between text-xs'):
+                    ui.label(f"Reconciliation Summary on key '{key}'").classes('font-bold text-indigo-400')
+                    ui.label(f"Completed in {duration_ms:.1f} ms").classes('text-gray-400 font-mono')
+
+                with ui.element('div').classes('grid grid-cols-1 md:grid-cols-4 gap-3 w-full'):
+                    with ui.element('div').classes('metric-box'):
+                        ui.label('MATCHING KEYS (BOTH)').classes('text-[10px] font-bold text-gray-400')
+                        ui.label(f"{match_cnt:,}").classes('text-lg font-black text-emerald-500')
+
+                    with ui.element('div').classes('metric-box'):
+                        ui.label(f"ONLY IN {t1}").classes('text-[10px] font-bold text-gray-400 truncate')
+                        ui.label(f"{only_t1_cnt:,}").classes('text-lg font-black text-amber-500')
+
+                    with ui.element('div').classes('metric-box'):
+                        ui.label(f"ONLY IN {t2}").classes('text-[10px] font-bold text-gray-400 truncate')
+                        ui.label(f"{only_t2_cnt:,}").classes('text-lg font-black text-rose-500')
+
+                    with ui.element('div').classes('metric-box'):
+                        ui.label('SCHEMA OVERLAP').classes('text-[10px] font-bold text-gray-400')
+                        ui.label(f"{len(common_cols)} common cols").classes('text-base font-bold text-purple-500')
+                        if only_in_1 or only_in_2:
+                            ui.label(f"+{len(only_in_1)} in T1, +{len(only_in_2)} in T2").classes('text-[10px] text-gray-500')
+
+                with ui.row().classes('items-center gap-2 mt-2'):
+                    ui.button(f"Inspect Rows only in '{t1}'", on_click=lambda: self._set_sql(f'SELECT t1.* FROM "{t1}" t1 LEFT JOIN "{t2}" t2 ON t1."{key}" = t2."{key}" WHERE t2."{key}" IS NULL LIMIT 100;')).props('dense flat outline rounded size="sm"').classes('text-xs font-semibold text-amber-400')
+                    ui.button(f"Inspect Rows only in '{t2}'", on_click=lambda: self._set_sql(f'SELECT t2.* FROM "{t2}" t2 LEFT JOIN "{t1}" t1 ON t2."{key}" = t1."{key}" WHERE t1."{key}" IS NULL LIMIT 100;')).props('dense flat outline rounded size="sm"').classes('text-xs font-semibold text-rose-400')
+
+            ui.notify('Reconciliation completed!', type='positive')
+        except Exception as ex:
+            ui.notify(f"Reconciliation error: {ex}", type='negative')
 
     def _run_sql_query(self):
         """Execute SQL query using DuckDB."""
@@ -2163,6 +2662,17 @@ class DataStudioApp:
             self.datatable_sql.columns = cols
             self.datatable_sql.rows = result_df.to_dicts()
             self.datatable_sql.update()
+
+            # Record in query history
+            self.query_history.insert(0, {
+                'query': query,
+                'time': time.strftime('%H:%M:%S'),
+                'rows': len(result_df),
+                'elapsed_ms': elapsed_ms
+            })
+            if len(self.query_history) > 20:
+                self.query_history = self.query_history[:20]
+            self._render_sql_history()
 
             self._log_perf(f"SQL: '{query[:40]}...' -> {len(result_df)} rows in {elapsed_ms:.1f}ms")
             ui.notify(f"Query returned {len(result_df):,} rows in {elapsed_ms:.1f}ms", type='positive')
@@ -2415,6 +2925,16 @@ LIMIT 50;"""
             elif fmt == 'Parquet':
                 data = ExportService.to_parquet(df)
                 ext = 'parquet'
+            elif fmt == 'Jupyter':
+                q = (self.txt_formula_bar.value or '').strip() if self.txt_formula_bar else f"SELECT * FROM {self.active_table} LIMIT 1000;"
+                file_p = self.datasets[self.active_table]['file_path']
+                data = ExportService.to_jupyter_notebook(fname, file_p, q).encode('utf-8')
+                ext = 'ipynb'
+            elif fmt == 'Python':
+                q = (self.txt_formula_bar.value or '').strip() if self.txt_formula_bar else f"SELECT * FROM {self.active_table} LIMIT 1000;"
+                file_p = self.datasets[self.active_table]['file_path']
+                data = ExportService.to_python_script(fname, file_p, q).encode('utf-8')
+                ext = 'py'
             else:
                 ui.notify(f"Unknown format: {fmt}", type='warning')
                 return

@@ -214,6 +214,17 @@ body {
     color: #34d399 !important;
 }
 
+.badge-json {
+    background: rgba(245, 158, 11, 0.15) !important;
+    border: 1px solid rgba(245, 158, 11, 0.35) !important;
+    color: #d97706 !important;
+}
+.body--dark .badge-json {
+    background: rgba(245, 158, 11, 0.2) !important;
+    border-color: rgba(251, 191, 36, 0.4) !important;
+    color: #fbbf24 !important;
+}
+
 /* Staged Uploader Styling */
 .q-uploader {
     width: 100% !important;
