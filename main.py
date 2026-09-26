@@ -171,7 +171,19 @@ class DataStudioApp:
         self.cmb_chart_type = None
         self.cmb_chart_x = None
         self.cmb_chart_y = None
+        self.cmb_chart_agg = None
+        self.cmb_chart_color = None
+        self.cmb_chart_barmode = None
+        self.cmb_chart_orientation = None
+        self.cmb_chart_palette = None
+        self.cmb_chart_grid = None
+        self.cmb_chart_top_n = None
+        self.cmb_chart_sort = None
         self.chart_container = None
+        self.chart_meta_container = None
+        self.chart_table_container = None
+        self._last_chart_fig = None
+        self._last_chart_df = None
 
         # Schema Page refs
         self.table_schema = None
@@ -2183,30 +2195,89 @@ class DataStudioApp:
     # PAGE 4: VISUALIZATIONS (PLOTLY)
     # ==========================================
     def _render_visualize_page(self):
-        """Visualizations Studio with Plotly Express."""
+        """Visualizations Studio with Polars Aggregations and Plotly."""
         with ui.card().classes('w-full p-5 modern-card gap-4'):
             with ui.row().classes('w-full items-center justify-between'):
                 with ui.column().classes('gap-0'):
-                    ui.label('Interactive Plotly Visualizer').classes('text-lg font-bold')
-                    ui.label('Generate Plotly charts directly from your active dataset').classes('text-xs text-gray-500')
+                    ui.label('Visualizations & Analytics Studio').classes('text-lg font-bold')
+                    ui.label('High-performance Polars multi-dimensional aggregations, grouping, styling, and charts').classes('text-xs text-gray-500')
+                with ui.row().classes('items-center gap-2'):
+                    ui.button('Swap Axes', icon='swap_horiz', on_click=self._swap_chart_axes).props('dense outline rounded').classes('text-xs')
+                    ui.button('Render Chart', icon='auto_graph', on_click=self._generate_chart).classes('modern-btn-primary text-xs font-bold')
 
-            # Controls Toolbar
-            with ui.row().classes('w-full items-center gap-3 flex-wrap p-3 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800'):
-                self.cmb_chart_type = ui.select(
-                    ['Histogram', 'Bar Chart', 'Scatter Plot', 'Line Chart', 'Box Plot', 'Pie Chart', 'Correlation Heatmap'],
-                    value='Histogram',
-                    label='Chart Type'
-                ).props('dense outlined rounded').classes('w-44 text-xs')
+            # Controls Toolbar: Tier 1 (Data Dimensions & Aggregation)
+            with ui.column().classes('w-full p-3 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 gap-3'):
+                with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                    self.cmb_chart_type = ui.select(
+                        ['Bar Chart', 'Line Chart', 'Area Chart', 'Scatter Plot', 'Histogram', 'Box Plot', 'Pie Chart', 'Donut Chart', 'Correlation Heatmap'],
+                        value='Bar Chart',
+                        label='Chart Type'
+                    ).props('dense outlined rounded').classes('w-44 text-xs')
 
-                self.cmb_chart_x = ui.select([], label='Column (X-Axis)').props('dense outlined rounded').classes('w-56 text-xs')
-                self.cmb_chart_y = ui.select([], label='Optional Column (Y-Axis)').props('dense outlined rounded').classes('w-56 text-xs')
+                    self.cmb_chart_x = ui.select([], label='Dimension (X-Axis)').props('dense outlined rounded').classes('w-52 text-xs')
+                    self.cmb_chart_y = ui.select([], label='Measure (Y-Axis)').props('dense outlined rounded').classes('w-52 text-xs')
 
-                ui.button('Generate Chart', icon='bar_chart', on_click=self._generate_chart).classes('modern-btn-primary text-xs')
+                    self.cmb_chart_agg = ui.select(
+                        ['COUNT', 'SUM', 'AVG (Mean)', 'MIN', 'MAX', 'MEDIAN', 'STD DEV', 'None (Raw / Sampled)'],
+                        value='COUNT',
+                        label='Aggregation'
+                    ).props('dense outlined rounded').classes('w-44 text-xs')
+
+                    self.cmb_chart_color = ui.select([], label='Color / Group by').props('dense outlined rounded').classes('w-48 text-xs')
+
+                # Controls Toolbar: Tier 2 (Visual Styling, Grid, Top-N & Layout)
+                with ui.row().classes('w-full items-center gap-3 flex-wrap border-t border-gray-200/60 dark:border-gray-800/60 pt-2'):
+                    self.cmb_chart_barmode = ui.select(
+                        ['Grouped', 'Stacked', 'Relative'],
+                        value='Grouped',
+                        label='Bar Mode'
+                    ).props('dense outlined rounded').classes('w-32 text-xs')
+
+                    self.cmb_chart_orientation = ui.select(
+                        ['Vertical', 'Horizontal'],
+                        value='Vertical',
+                        label='Orientation'
+                    ).props('dense outlined rounded').classes('w-32 text-xs')
+
+                    self.cmb_chart_top_n = ui.select(
+                        ['10', '20', '30', '50', '100', 'All'],
+                        value='30',
+                        label='Top Groups'
+                    ).props('dense outlined rounded').classes('w-32 text-xs')
+
+                    self.cmb_chart_sort = ui.select(
+                        ['Metric (High to Low)', 'Metric (Low to High)', 'X Label (A-Z)', 'X Label (Z-A)'],
+                        value='Metric (High to Low)',
+                        label='Sort Order'
+                    ).props('dense outlined rounded').classes('w-44 text-xs')
+
+                    self.cmb_chart_palette = ui.select(
+                        ['Default (Indigo)', 'Emerald', 'Viridis', 'Plasma', 'Turbo', 'Plotly', 'Bold', 'Pastel', 'Sunset'],
+                        value='Default (Indigo)',
+                        label='Color Palette'
+                    ).props('dense outlined rounded').classes('w-40 text-xs')
+
+                    self.cmb_chart_grid = ui.select(
+                        ['Subtle Grid', 'Prominent Grid', 'Y-Axis Only', 'X-Axis Only', 'No Grid'],
+                        value='Subtle Grid',
+                        label='Grid Style'
+                    ).props('dense outlined rounded').classes('w-36 text-xs')
+
+            # Metadata & Info Banner
+            self.chart_meta_container = ui.column().classes('w-full gap-2')
 
             # Dynamic Chart Box
-            self.chart_container = ui.column().classes('w-full min-h-[460px] flex items-center justify-center')
+            self.chart_container = ui.column().classes('w-full min-h-[500px] flex items-center justify-center')
             with self.chart_container:
-                ui.label('Select chart options and click "Generate Chart" to visualize data').classes('text-sm text-gray-400')
+                with ui.column().classes('items-center gap-2 py-16'):
+                    ui.icon('bar_chart', size='48px').classes('text-gray-300 dark:text-gray-700')
+                    ui.label('Select chart options and click "Render Chart" to generate visualizations').classes('text-sm text-gray-400')
+
+            # Aggregated Data Table Expander
+            with ui.expansion('Aggregated Data Table', icon='table_chart').classes('w-full modern-card border border-gray-200 dark:border-gray-800 text-xs'):
+                self.chart_table_container = ui.column().classes('w-full p-2')
+                with self.chart_table_container:
+                    ui.label('Aggregated records will appear here after chart is rendered.').classes('text-xs text-gray-400')
 
     # ==========================================
     # PAGE 5: COLUMN PROFILER
@@ -2521,6 +2592,9 @@ class DataStudioApp:
         if self.cmb_chart_y:
             self.cmb_chart_y.set_options(['None'] + cols)
             self.cmb_chart_y.value = 'None'
+        if hasattr(self, 'cmb_chart_color') and self.cmb_chart_color:
+            self.cmb_chart_color.set_options(['None'] + cols)
+            self.cmb_chart_color.value = 'None'
 
         if self.cmb_profiler_col:
             self.cmb_profiler_col.set_options(cols)
@@ -2816,66 +2890,110 @@ LIMIT 50;"""
     # ==========================================
     # VISUALIZATIONS LOGIC
     # ==========================================
+    def _swap_chart_axes(self):
+        """Swap selected X and Y axis columns."""
+        if not self.cmb_chart_x or not self.cmb_chart_y:
+            return
+        curr_x = self.cmb_chart_x.value
+        curr_y = self.cmb_chart_y.value
+        if curr_y and curr_y != 'None':
+            self.cmb_chart_x.value = curr_y
+            self.cmb_chart_y.value = curr_x
+            ui.notify(f"Swapped axes: X='{curr_y}', Y='{curr_x}'", type='info')
+        else:
+            ui.notify("Select a valid Y-Axis column to swap with X-Axis", type='warning')
+
+    def _export_chart_table_csv(self):
+        """Export the underlying aggregated chart data as CSV download."""
+        if not hasattr(self, '_last_chart_df') or self._last_chart_df is None:
+            ui.notify('No chart data to export', type='warning')
+            return
+        try:
+            csv_bytes = self._last_chart_df.write_csv().encode('utf-8')
+            ui.download(csv_bytes, 'chart_aggregated_data.csv')
+            ui.notify('Downloaded chart data CSV', type='positive')
+        except Exception as ex:
+            ui.notify(f"Export failed: {str(ex)}", type='negative')
+
     def _generate_chart(self):
-        """Generate Plotly chart from active dataset."""
+        """Generate Plotly chart from active dataset with aggregations and color grouping."""
         df = self.current_df
         if df is None:
-            ui.notify('No active dataset', type='warning')
+            ui.notify('No active dataset loaded', type='warning')
             return
 
-        chart_type = self.cmb_chart_type.value
-        col_x = self.cmb_chart_x.value
-        col_y = self.cmb_chart_y.value if self.cmb_chart_y.value != 'None' else None
+        chart_type = self.cmb_chart_type.value if self.cmb_chart_type else 'Bar Chart'
+        col_x = self.cmb_chart_x.value if self.cmb_chart_x else None
+        col_y = self.cmb_chart_y.value if (self.cmb_chart_y and self.cmb_chart_y.value != 'None') else None
+        agg_func = self.cmb_chart_agg.value if hasattr(self, 'cmb_chart_agg') and self.cmb_chart_agg else 'COUNT'
+        color_col = self.cmb_chart_color.value if (hasattr(self, 'cmb_chart_color') and self.cmb_chart_color and self.cmb_chart_color.value != 'None') else None
+        barmode = self.cmb_chart_barmode.value if hasattr(self, 'cmb_chart_barmode') and self.cmb_chart_barmode else 'Grouped'
+        orientation = self.cmb_chart_orientation.value if hasattr(self, 'cmb_chart_orientation') and self.cmb_chart_orientation else 'Vertical'
+        palette = self.cmb_chart_palette.value if hasattr(self, 'cmb_chart_palette') and self.cmb_chart_palette else 'Default (Indigo)'
+        grid_style = self.cmb_chart_grid.value if hasattr(self, 'cmb_chart_grid') and self.cmb_chart_grid else 'Subtle Grid'
 
-        if not col_x:
-            ui.notify('Please select an X column', type='warning')
-            return
+        top_n_str = self.cmb_chart_top_n.value if hasattr(self, 'cmb_chart_top_n') and self.cmb_chart_top_n else '30'
+        top_n = None if top_n_str == 'All' else int(top_n_str)
+        sort_order = self.cmb_chart_sort.value if hasattr(self, 'cmb_chart_sort') and self.cmb_chart_sort else 'Metric (High to Low)'
 
         try:
-            import plotly.express as px
+            from core.viz import build_chart_figure
 
-            chart_df = df.sample(min(15000, len(df)), seed=42).to_pandas()
-            tpl = 'plotly_dark' if self.dark_mode.value else 'plotly_white'
+            is_dark = bool(self.dark_mode.value) if hasattr(self, 'dark_mode') and self.dark_mode else True
 
-            if chart_type == 'Histogram':
-                fig = px.histogram(chart_df, x=col_x, nbins=40, template=tpl, color_discrete_sequence=['#6366f1'])
-            elif chart_type == 'Bar Chart':
-                counts = chart_df[col_x].value_counts().head(25).reset_index()
-                counts.columns = [col_x, 'count']
-                fig = px.bar(counts, x=col_x, y='count', template=tpl, color_discrete_sequence=['#8b5cf6'])
-            elif chart_type == 'Scatter Plot':
-                if not col_y:
-                    ui.notify('Scatter plot requires both X and Y columns', type='warning')
-                    return
-                fig = px.scatter(chart_df, x=col_x, y=col_y, template=tpl, color_discrete_sequence=['#06b6d4'])
-            elif chart_type == 'Line Chart':
-                if col_y:
-                    fig = px.line(chart_df.head(500), x=col_x, y=col_y, template=tpl, color_discrete_sequence=['#6366f1'])
-                else:
-                    fig = px.line(chart_df.head(500), y=col_x, template=tpl, color_discrete_sequence=['#6366f1'])
-            elif chart_type == 'Box Plot':
-                fig = px.box(chart_df, y=col_x, x=col_y if col_y else None, template=tpl, color_discrete_sequence=['#ec4899'])
-            elif chart_type == 'Pie Chart':
-                counts = chart_df[col_x].value_counts().head(12).reset_index()
-                counts.columns = [col_x, 'count']
-                fig = px.pie(counts, names=col_x, values='count', template=tpl)
-            elif chart_type == 'Correlation Heatmap':
-                numeric_df = chart_df.select_dtypes(include=['number'])
-                if len(numeric_df.columns) < 2:
-                    ui.notify('Need at least 2 numeric columns for correlation', type='warning')
-                    return
-                corr = numeric_df.corr()
-                fig = px.imshow(corr, text_auto='.2f', template=tpl, color_continuous_scale='Viridis')
-            else:
-                ui.notify(f"Unknown chart type: {chart_type}", type='warning')
-                return
+            fig, summary_df, meta = build_chart_figure(
+                df=df,
+                chart_type=chart_type,
+                x_col=col_x,
+                y_col=col_y,
+                agg_func=agg_func,
+                color_col=color_col,
+                barmode=barmode,
+                orientation=orientation,
+                palette=palette,
+                grid_style=grid_style,
+                top_n=top_n,
+                sort_order=sort_order,
+                dark_mode=is_dark,
+            )
 
-            fig.update_layout(margin=dict(l=20, r=20, t=30, b=20), height=460)
+            self._last_chart_fig = fig
+            self._last_chart_df = summary_df
 
+            # Render Chart
             self.chart_container.clear()
             with self.chart_container:
-                ui.plotly(fig).classes('w-full')
-            ui.notify(f"Generated {chart_type}", type='positive')
+                ui.plotly(fig).classes('w-full h-[520px]')
+
+            # Render Meta Info Banner
+            if hasattr(self, 'chart_meta_container') and self.chart_meta_container:
+                self.chart_meta_container.clear()
+                with self.chart_meta_container:
+                    with ui.row().classes('w-full items-center justify-between p-2.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200/60 dark:border-indigo-800/50 text-xs flex-wrap gap-2'):
+                        with ui.row().classes('items-center gap-2 flex-wrap'):
+                            ui.badge(f"Chart: {chart_type}", color='indigo').props('rounded outline').classes('text-[11px] font-bold')
+                            ui.badge(f"Formula: {meta.get('formula', '')}", color='purple').props('rounded').classes('text-[11px]')
+                            ui.badge(f"Processed {meta.get('rows_total', 0):,} rows ➔ {meta.get('rows_plotted', 0):,} points", color='teal').props('rounded outline').classes('text-[11px]')
+                            if color_col:
+                                ui.badge(f"Color: {color_col} ({barmode})", color='amber').props('rounded outline').classes('text-[11px]')
+                            ui.badge(f"Grid: {grid_style}", color='blue-grey').props('rounded outline').classes('text-[11px]')
+
+                        with ui.row().classes('items-center gap-2'):
+                            ui.button('Export Table CSV', icon='file_download', on_click=self._export_chart_table_csv).props('dense flat').classes('text-xs font-semibold')
+
+            # Render Data Table Preview
+            if hasattr(self, 'chart_table_container') and self.chart_table_container and summary_df is not None:
+                self.chart_table_container.clear()
+                with self.chart_table_container:
+                    cols_def = [{'name': c, 'label': c, 'field': c, 'sortable': True} for c in summary_df.columns]
+                    rows_data = summary_df.head(200).to_dicts()
+                    ui.table(
+                        columns=cols_def,
+                        rows=rows_data,
+                        pagination={'rowsPerPage': 15}
+                    ).classes('w-full').props('flat bordered dense separator="cell"')
+
+            ui.notify(f"Rendered {chart_type} ({meta.get('rows_plotted', 0):,} points)", type='positive')
 
         except Exception as ex:
             ui.notify(f"Chart render error: {str(ex)}", type='negative')
