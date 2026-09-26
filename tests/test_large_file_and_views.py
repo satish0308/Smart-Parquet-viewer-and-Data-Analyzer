@@ -150,3 +150,19 @@ def test_real_11gb_desktop_file_if_available():
     # Fast query on 465M rows
     res = app.session.query_engine.execute("SELECT count(*) as total FROM huge_dataset")
     assert res["total"][0] == 465203298
+
+    # Verify column statistics rollup
+    meta = d["metadata"]
+    stock_col = next(c for c in meta.schema if c.name == "dat_stock_date")
+    assert stock_col.min_val is not None
+    assert stock_col.max_val is not None
+    assert stock_col.null_count == 0
+
+    # Verify fast sampled data quality audit on 465M rows without freezing
+    from core.quality import DataQualityAuditor
+    auditor = DataQualityAuditor(app.session.query_engine)
+    report = auditor.audit_table("huge_dataset")
+    assert report.is_sampled is True
+    assert report.total_rows == 465203298
+    assert report.audit_duration_ms < 5000  # Must finish in under 5 seconds
+    assert report.overall_score > 0

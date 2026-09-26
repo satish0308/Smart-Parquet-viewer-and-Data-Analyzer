@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from nicegui import app, ui
+from nicegui import app, ui, run
 import polars as pl
 
 from config import config
@@ -641,6 +641,7 @@ class DataStudioApp:
                                 placeholder='Type meaningful table name (e.g. sales, fact_download, budget)...'
                             ).props('dense outlined rounded clearable bg-white dark:bg-gray-900').classes('w-full text-xs font-mono')
                             ui.label('💡 Name this table here so tabs, SQL queries, and views use this clean name instead of raw system file hashes.').classes('text-[11px] text-gray-500 dark:text-gray-400')
+                            ui.label('⚡ For large files (>500 MB), use the Local File / Folder Scanner on the right for instant 0-second memory-mapped loading without uploading.').classes('text-[11px] text-amber-500/90 font-medium')
 
                         # Explicit Upload Button
                         with ui.row().classes('w-full items-center justify-between mt-1'):
@@ -831,9 +832,8 @@ class DataStudioApp:
                     target_alias = None
                     if custom_alias:
                         target_alias = custom_alias if len(files) == 1 else f"{custom_alias}_{idx+1}"
-                    else:
-                        target_alias = sanitize_table_name(filename)
-                    self.load_dataset_file(dest_path, custom_table_name=target_alias)
+                    self._update_status(f'Ingesting {filename} into DuckDB & registry...', 'warning')
+                    await run.io_bound(self.load_dataset_file, dest_path, custom_table_name=target_alias)
                     loaded_count += 1
                 except Exception as ex:
                     print(f"Upload error for {filename}: {ex}")
@@ -1548,13 +1548,16 @@ class DataStudioApp:
             result_df = self.session.query_engine.execute(query.strip())
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
-            if self.badge_formula_rows:
-                tot = self.datasets[self.active_table]['rows'] if (self.active_table and self.active_table in self.datasets) else len(result_df)
-                self.badge_formula_rows.set_text(f"{len(result_df):,} / {tot:,} rows")
-            if self.badge_formula_latency:
-                self.badge_formula_latency.set_text(f"⚡ {elapsed_ms:.1f} ms")
-
-            self._render_grid_contents(query_df=result_df)
+            if len(result_df) > 10000:
+                display_df = result_df.head(10000)
+                if self.badge_formula_rows:
+                    self.badge_formula_rows.set_text(f"Showing 10,000 / {len(result_df):,} rows (capped)")
+                self._render_grid_contents(query_df=display_df)
+            else:
+                if self.badge_formula_rows:
+                    tot = self.datasets[self.active_table]['rows'] if (self.active_table and self.active_table in self.datasets) else len(result_df)
+                    self.badge_formula_rows.set_text(f"{len(result_df):,} / {tot:,} rows")
+                self._render_grid_contents(query_df=result_df)
 
             result_cols = set(result_df.columns)
             self.selected_columns = result_cols
@@ -1968,15 +1971,23 @@ class DataStudioApp:
                         ui.label(f"Ready to Audit '{self.active_table}'").classes('text-base font-bold')
                         ui.label('Click "Run Quality Audit" above to analyze data quality dimensions and detect anomalies.').classes('text-xs text-gray-500')
 
-    def _run_quality_audit(self):
+    async def _run_quality_audit(self):
         """Execute quality audit using DataQualityAuditor on active table."""
         if not self.active_table:
             ui.notify('No active dataset to audit', type='warning')
             return
 
+        if self.container_quality_results:
+            self.container_quality_results.clear()
+            with self.container_quality_results:
+                with ui.card().classes('w-full p-8 modern-card items-center justify-center gap-3'):
+                    ui.spinner('dots', size='lg', color='indigo')
+                    ui.label(f"Running multi-dimensional data quality audit on '{self.active_table}'...").classes('text-sm font-bold text-indigo-400')
+                    ui.label('Vectorized DuckDB checks: completeness, duplicate rows, whitespace hygiene, zero-variance & numeric IQR outliers...').classes('text-xs text-gray-400')
+
         try:
             auditor = DataQualityAuditor(self.session.query_engine)
-            report = auditor.audit_table(self.active_table)
+            report = await run.io_bound(auditor.audit_table, self.active_table)
             self.quality_report = report
             self._render_quality_dashboard(report)
             ui.notify(f"Quality audit completed in {report.audit_duration_ms:.1f}ms! Score: {report.overall_score}% ({report.grade})", type='positive')
@@ -2004,6 +2015,8 @@ class DataStudioApp:
                             with ui.row().classes('items-center gap-2'):
                                 ui.label(f"Health Scorecard: {report.table_name}").classes('text-base font-bold')
                                 ui.badge(f"Grade: {report.grade}", color=score_color).props('rounded font-bold text-xs')
+                                if getattr(report, 'is_sampled', False):
+                                    ui.badge(f"⚡ Fast Sample: {report.sample_rows:,} / {report.total_rows:,} rows", color='indigo').props('rounded outline text-[10px]')
                             ui.label(f"Audited {report.total_rows:,} records across {report.total_columns} columns in {report.audit_duration_ms:.1f} ms").classes('text-xs text-gray-500 font-mono')
 
                     with ui.row().classes('items-center gap-2'):
@@ -2232,7 +2245,10 @@ class DataStudioApp:
                     {'name': 'index', 'label': '#', 'field': 'index', 'align': 'left'},
                     {'name': 'name', 'label': 'Column Name', 'field': 'name', 'align': 'left', 'sortable': True},
                     {'name': 'dtype', 'label': 'Data Type', 'field': 'dtype', 'align': 'left', 'sortable': True},
-                    {'name': 'nullable', 'label': 'Nullable', 'field': 'nullable', 'align': 'center'}
+                    {'name': 'nullable', 'label': 'Nullable', 'field': 'nullable', 'align': 'center'},
+                    {'name': 'null_count', 'label': 'Null Count', 'field': 'null_count', 'align': 'right', 'sortable': True},
+                    {'name': 'min_val', 'label': 'Min Value (Full Dataset)', 'field': 'min_val', 'align': 'left', 'sortable': True},
+                    {'name': 'max_val', 'label': 'Max Value (Full Dataset)', 'field': 'max_val', 'align': 'left', 'sortable': True}
                 ],
                 rows=[],
                 pagination={'rowsPerPage': 50}
@@ -2406,11 +2422,15 @@ class DataStudioApp:
 
         schema_rows = []
         for i, col in enumerate(meta.schema):
+            nc_str = f"{col.null_count:,}" if col.null_count is not None else ("✓ 0" if not col.nullable else "-")
             schema_rows.append({
                 'index': i + 1,
                 'name': col.name,
                 'dtype': col.dtype,
-                'nullable': '✓ Yes' if col.nullable else '✗ No'
+                'nullable': '✓ Yes' if col.nullable else '✗ No',
+                'null_count': nc_str,
+                'min_val': col.min_val or 'N/A',
+                'max_val': col.max_val or 'N/A'
             })
         self.table_schema.rows = schema_rows
         self.table_schema.update()
@@ -2475,10 +2495,18 @@ class DataStudioApp:
                         ui.label(f"Size: {sz_mb:.2f} MB ({rg.total_byte_size:,} B)").classes('text-xs text-gray-500 font-mono')
 
                     with ui.row().classes('w-full gap-2 flex-wrap mt-1'):
-                        for col in rg.columns[:8]:
+                        for col in rg.columns:
                             comp = col.get('compression', 'UNCOMPRESSED')
                             sz = col.get('compressed_size', 0)
-                            ui.badge(f"{col['name']}: {comp} ({sz:,} B)", color='purple').props('outline rounded').classes('text-[11px]')
+                            stat_parts = []
+                            if col.get('min') is not None:
+                                stat_parts.append(f"Min: {col['min']}")
+                            if col.get('max') is not None:
+                                stat_parts.append(f"Max: {col['max']}")
+                            if col.get('null_count') is not None:
+                                stat_parts.append(f"Nulls: {col['null_count']}")
+                            stat_str = (" | " + ", ".join(stat_parts)) if stat_parts else ""
+                            ui.badge(f"{col['name']}: {comp} ({sz:,} B){stat_str}", color='purple').props('outline rounded').classes('text-[11px]')
 
     def _update_dropdown_columns(self):
         """Update column select options in Visualizer and Profiler."""
@@ -2673,13 +2701,17 @@ class DataStudioApp:
             result_df = self.session.query_engine.execute(query)
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
-            self.badge_sql_rows.set_text(f"{len(result_df):,} rows")
+            if len(result_df) > 5000:
+                self.badge_sql_rows.set_text(f"Showing 5,000 / {len(result_df):,} rows")
+                self.datatable_sql.rows = result_df.head(5000).to_dicts()
+            else:
+                self.badge_sql_rows.set_text(f"{len(result_df):,} rows")
+                self.datatable_sql.rows = result_df.to_dicts()
             self.badge_sql_time.set_text(f"{elapsed_ms:.1f} ms")
 
             # Update results table
             cols = [{'name': c, 'label': c, 'field': c, 'align': 'left', 'sortable': True} for c in result_df.columns]
             self.datatable_sql.columns = cols
-            self.datatable_sql.rows = result_df.to_dicts()
             self.datatable_sql.update()
 
             # Record in query history
@@ -2871,9 +2903,20 @@ LIMIT 50;"""
         self.container_profiler_results.clear()
         with self.container_profiler_results:
             if is_sampled:
-                with ui.element('div').classes('w-full p-2.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-center justify-between text-xs'):
-                    ui.label(f"⚡ Instant Profile Preview (Computed on first {len(df):,} of {tot_rows:,} records in '{self.active_table}')").classes('font-semibold text-indigo-500')
-                    ui.badge(f"{len(df):,} / {tot_rows:,} rows", color='indigo').props('rounded text-[10px]')
+                meta = d.get('metadata')
+                meta_col = next((c for c in meta.schema if c.name == col), None) if meta else None
+                with ui.element('div').classes('w-full p-2.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex flex-col gap-1 text-xs'):
+                    with ui.row().classes('w-full items-center justify-between'):
+                        ui.label(f"⚡ Instant Profile Preview (Computed on first {len(df):,} of {tot_rows:,} records in '{self.active_table}')").classes('font-semibold text-indigo-500')
+                        ui.badge(f"{len(df):,} / {tot_rows:,} rows", color='indigo').props('rounded text-[10px]')
+                    if meta_col and (meta_col.null_count is not None or meta_col.min_val is not None or meta_col.max_val is not None):
+                        with ui.row().classes('w-full items-center gap-3 text-[11px] text-gray-400 font-mono pt-1 border-t border-indigo-200/50 dark:border-indigo-800/40'):
+                            if meta_col.null_count is not None:
+                                ui.label(f"Full Dataset Nulls: {meta_col.null_count:,}")
+                            if meta_col.min_val is not None:
+                                ui.label(f"• Global Min: {meta_col.min_val}")
+                            if meta_col.max_val is not None:
+                                ui.label(f"• Global Max: {meta_col.max_val}")
 
             # Top Summary Cards
             with ui.element('div').classes('grid grid-cols-2 md:grid-cols-4 gap-3 w-full'):

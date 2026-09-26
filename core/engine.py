@@ -16,6 +16,9 @@ class ColumnInfo:
     name: str
     dtype: str
     nullable: bool = True
+    min_val: Optional[str] = None
+    max_val: Optional[str] = None
+    null_count: Optional[int] = None
 
 
 @dataclass
@@ -190,38 +193,62 @@ class ParquetEngine:
             )
             return self._metadata
 
-        pf = pq.ParquetFile(file_path)
+        pf = pq.ParquetFile(file_path, memory_map=True)
         self._file_handle = pf
 
-        schema = []
-        for field in pf.schema_arrow:
-            schema.append(ColumnInfo(
-                name=field.name,
-                dtype=str(field.type),
-                nullable=field.nullable,
-            ))
-
         row_groups = []
+        num_cols = pf.metadata.num_columns
+        col_mins = {j: [] for j in range(num_cols)}
+        col_maxs = {j: [] for j in range(num_cols)}
+        col_nulls = {j: 0 for j in range(num_cols)}
+        has_stats = {j: False for j in range(num_cols)}
+
         for i in range(pf.metadata.num_row_groups):
             rg = pf.metadata.row_group(i)
             columns = []
             for j in range(rg.num_columns):
                 col = rg.column(j)
-                columns.append({
+                col_info = {
                     "name": col.path_in_schema,
                     "compression": str(col.compression),
                     "physical_type": str(col.physical_type),
                     "compressed_size": col.total_compressed_size,
                     "uncompressed_size": col.total_uncompressed_size,
-                })
+                }
                 if col.is_stats_set:
-                    columns[-1]["min"] = str(col.statistics.min) if col.statistics.min is not None else None
-                    columns[-1]["max"] = str(col.statistics.max) if col.statistics.max is not None else None
-                    columns[-1]["null_count"] = col.statistics.null_count
+                    has_stats[j] = True
+                    s_min = str(col.statistics.min) if col.statistics.min is not None else None
+                    s_max = str(col.statistics.max) if col.statistics.max is not None else None
+                    s_null = col.statistics.null_count
+                    col_info["min"] = s_min
+                    col_info["max"] = s_max
+                    col_info["null_count"] = s_null
+
+                    if col.statistics.min is not None:
+                        col_mins[j].append(col.statistics.min)
+                    if col.statistics.max is not None:
+                        col_maxs[j].append(col.statistics.max)
+                    if s_null is not None:
+                        col_nulls[j] += s_null
+                columns.append(col_info)
             row_groups.append(RowGroupInfo(
                 num_rows=rg.num_rows,
                 total_byte_size=rg.total_byte_size,
                 columns=columns,
+            ))
+
+        schema = []
+        for j, field in enumerate(pf.schema_arrow):
+            c_min = str(min(col_mins[j])) if col_mins[j] else None
+            c_max = str(max(col_maxs[j])) if col_maxs[j] else None
+            c_null = col_nulls[j] if has_stats[j] else None
+            schema.append(ColumnInfo(
+                name=field.name,
+                dtype=str(field.type),
+                nullable=field.nullable,
+                min_val=c_min,
+                max_val=c_max,
+                null_count=c_null,
             ))
 
         # Estimate memory usage (rough approximation)
