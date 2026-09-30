@@ -5,9 +5,18 @@ echo "🚀 Starting Parquet Explorer Fast..."
 echo "====================================="
 
 # Activate conda environment if available, else venv
-if [ -d "/home/satish/anaconda3/envs/parquet-fast" ]; then
+if command -v conda &> /dev/null && conda info --envs | grep -q "parquet-fast"; then
     echo "Activating conda environment 'parquet-fast'..."
-    eval "$(/home/satish/anaconda3/bin/conda shell.bash hook)"
+    eval "$(conda shell.bash hook)"
+    conda activate parquet-fast
+elif [ -n "$CONDA_PREFIX" ] && [ -d "$CONDA_PREFIX/envs/parquet-fast" ]; then
+    eval "$(conda shell.bash hook)"
+    conda activate parquet-fast
+elif [ -d "$HOME/anaconda3/envs/parquet-fast" ]; then
+    eval "$($HOME/anaconda3/bin/conda shell.bash hook)"
+    conda activate parquet-fast
+elif [ -d "$HOME/miniconda3/envs/parquet-fast" ]; then
+    eval "$($HOME/miniconda3/bin/conda shell.bash hook)"
     conda activate parquet-fast
 elif [ -d "venv" ]; then
     source venv/bin/activate

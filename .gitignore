@@ -41,8 +41,35 @@ htmlcov/
 
 # Logs & Temporary files
 *.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
 /tmp/
 .DS_Store
-# Application Data & Catalog
+Thumbs.db
+
+# Datasets & Data Files
+*.parquet
+*.snappy.parquet
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.feather
+*.arrow
+*.jsonl
+sample_data/
+data/
+datasets/
+
+# Database Files
+*.duckdb*
+*.db
+*.db-*
+*.sqlite*
+
+# Application State & Dataset Catalogs
 .dataset_catalog.json
 *.dataset_catalog.json

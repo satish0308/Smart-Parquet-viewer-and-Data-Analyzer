@@ -11,6 +11,7 @@ Comprehensive Test Suite for Excel++ High-Performance Data Studio Features:
 
 import os
 import json
+import shutil
 import pytest
 import polars as pl
 from pathlib import Path
@@ -18,10 +19,69 @@ from main import DataStudioApp, GLOBAL_DATASETS, sheet_view
 from core.engine import ParquetEngine
 
 
+@pytest.fixture(scope="session", autouse=True)
+def setup_test_sample_data():
+    """Create synthetic mock test datasets for test suite and clean up automatically."""
+    sample_dir = Path("sample_data")
+    sample_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Mock budget.xlsx using openpyxl
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Department", "Quarter", "Budget_USD", "Actual_USD", "Headcount"])
+    ws.append(["Engineering", "Q1", 150000, 142000, 25])
+    ws.append(["Marketing", "Q1", 80000, 85000, 12])
+    ws.append(["Sales", "Q1", 120000, 118000, 18])
+    ws.append(["Finance", "Q1", 60000, 59000, 8])
+    ws.append(["HR", "Q1", 45000, 41000, 6])
+    wb.save(sample_dir / "budget.xlsx")
+
+    # 2. Mock inventory.parquet
+    df_inv = pl.DataFrame({
+        "VARIANTMATERIALCODE": ["26202120CP0011780", "26200528TJ00148", "26302442MC00140"],
+        "STORE_ID": ["STORE_023", "STORE_022", "STORE_016"],
+        "STOCK_ON_HAND": [109, 379, 322],
+        "REORDER_POINT": [47, 45, 92],
+        "UNIT_COST": [124.54, 57.55, 115.64],
+        "IS_ACTIVE": [True, True, True],
+    })
+    df_inv.write_parquet(sample_dir / "inventory.parquet")
+
+    # 3. Mock daily_sales.csv
+    df_sales = pl.DataFrame({
+        "VARIANTMATERIALCODE": ["26201305CP0041080", "26302320MT001450", "26200182KK001350"],
+        "SALE_DATE": ["2026-03-02", "2026-03-03", "2026-03-02"],
+        "STORE_ID": ["STORE_015", "STORE_007", "STORE_024"],
+        "QUANTITY_SOLD": [13, 9, 14],
+        "UNIT_PRICE": [81.79, 171.28, 18.22],
+        "DISCOUNT_PCT": [0.0, 0.2, 0.0],
+        "NET_REVENUE": [1063.27, 1233.22, 255.08],
+    })
+    df_sales.write_csv(sample_dir / "daily_sales.csv")
+
+    # 4. Mock stores.parquet
+    df_stores = pl.DataFrame({
+        "STORE_ID": ["STORE_001", "STORE_002", "STORE_003"],
+        "STORE_NAME": ["Retail Flagship 1", "Retail Flagship 2", "Retail Flagship 3"],
+        "REGION": ["South", "Central", "West"],
+        "CITY": ["Chicago", "Chicago", "Chicago"],
+        "SQUARE_FEET": [11571, 39543, 12136],
+    })
+    df_stores.write_parquet(sample_dir / "stores.parquet")
+
+    yield
+
+    # Clean up mock files after tests complete to avoid keeping any data files on disk
+    if sample_dir.exists():
+        shutil.rmtree(sample_dir, ignore_errors=True)
+
+
 def test_excel_ingestion_and_metadata():
     """Verify that ParquetEngine reads .xlsx and .xls accurately."""
     xlsx_path = "sample_data/budget.xlsx"
     assert os.path.exists(xlsx_path), "sample_data/budget.xlsx must exist"
+
 
     engine = ParquetEngine()
     meta = engine.extract_metadata(xlsx_path)

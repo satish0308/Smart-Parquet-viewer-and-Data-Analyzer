@@ -101,8 +101,8 @@ def test_sql_query_engine_file_views(temp_parquet_file, temp_csv_file):
 
 def test_normalize_file_path():
     """Verify that Windows drive paths are cleanly converted to WSL /mnt/ format."""
-    win1 = r"C:\Users\satish\Desktop\test.parquet"
-    assert normalize_file_path(win1) == "/mnt/c/Users/satish/Desktop/test.parquet"
+    win1 = r"C:\Users\testuser\Desktop\test.parquet"
+    assert normalize_file_path(win1) == "/mnt/c/Users/testuser/Desktop/test.parquet"
 
     win2 = "D:/datasets/sales.csv"
     assert normalize_file_path(win2) == "/mnt/d/datasets/sales.csv"
@@ -132,10 +132,10 @@ def test_datastudioapp_large_file_flow(temp_parquet_file):
 
 
 def test_real_11gb_desktop_file_if_available():
-    """Verify that the user's specific 11.27 GB desktop file loads cleanly if present."""
-    large_path = "/mnt/c/Users/satish.hiremath/Desktop/part-00000-210b975a-5f31-4f24-a54e-c9d164e4f6be-c000.snappy.parquet"
-    if not os.path.exists(large_path):
-        pytest.skip("Desktop large file not present on this machine")
+    """Verify that a large parquet file loads cleanly if configured via environment variable."""
+    large_path = os.environ.get("LARGE_PARQUET_TEST_PATH", "")
+    if not large_path or not os.path.exists(large_path):
+        pytest.skip("LARGE_PARQUET_TEST_PATH not configured or not present on this machine")
 
     app = DataStudioApp()
     app.load_dataset_file(large_path, custom_table_name="huge_dataset")

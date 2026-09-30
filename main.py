@@ -27,8 +27,8 @@ from services.session import SessionState
 from ui.styles import STYLES
 
 
-SAMPLE_PARQUET_PATH = "/mnt/c/Users/satish.hiremath/Desktop/OneDrive - o9 Solutions/Desktop/backup_wsl_ubuntu/myclaude/allfilesho/parquet-explorer/item_master.parquet"
-SAMPLE_DIR_PATH = "/mnt/c/Users/satish.hiremath/Desktop/OneDrive - o9 Solutions/Desktop/backup_wsl_ubuntu/myclaude/allfilesho/parquet-explorer-fast/sample_data"
+SAMPLE_PARQUET_PATH = os.environ.get("SAMPLE_PARQUET_PATH", "")
+SAMPLE_DIR_PATH = os.environ.get("SAMPLE_DIR_PATH", str(Path(__file__).parent / "sample_data"))
 
 # Global Dataset Registry shared across studio tabs and pop-out window routes
 GLOBAL_DATASETS: dict[str, dict] = {}
@@ -1007,13 +1007,14 @@ class DataStudioApp:
     def _load_sample_pack(self):
         """One-click load the multi-file demo pack (Parquet + CSV)."""
         paths_to_load = []
-        if os.path.exists(SAMPLE_PARQUET_PATH):
+        if SAMPLE_PARQUET_PATH and os.path.exists(SAMPLE_PARQUET_PATH):
             paths_to_load.append(SAMPLE_PARQUET_PATH)
 
-        sample_dir = Path(SAMPLE_DIR_PATH)
-        if sample_dir.exists():
-            paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.parquet"))])
-            paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.csv"))])
+        if SAMPLE_DIR_PATH:
+            sample_dir = Path(SAMPLE_DIR_PATH)
+            if sample_dir.exists():
+                paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.parquet"))])
+                paths_to_load.extend([str(f) for f in sorted(sample_dir.glob("*.csv"))])
 
         if not paths_to_load:
             ui.notify('Sample datasets not found on disk', type='warning')
