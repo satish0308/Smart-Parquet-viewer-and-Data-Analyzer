@@ -168,8 +168,39 @@ class SQLQueryEngine:
                 except Exception:
                     pass
 
+        # Sync file views (ensure DuckDB view exists)
+        for name, file_path in self._file_views.items():
+            try:
+                self._conn.execute(f'SELECT 1 FROM "{name}" LIMIT 0')
+            except Exception:
+                try:
+                    escaped_path = str(file_path).replace("'", "''")
+                    if file_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                        sep = '\t' if file_path.lower().endswith('.tsv') else ','
+                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true);')
+                    elif file_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\');')
+                    else:
+                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\');')
+                except Exception:
+                    pass
+
         normalized_query = self.normalize_query(query)
-        result = self._conn.execute(normalized_query)
+        try:
+            result = self._conn.execute(normalized_query)
+        except Exception as ex:
+            err_msg = str(ex)
+            if "does not exist" in err_msg and "Table with name" in err_msg:
+                tables = self.get_tables()
+                tbl_list = ", ".join(f"'{t}'" for t in tables) if tables else "None"
+                match = re.search(r'Table with name (\S+) does not exist', err_msg)
+                missing = match.group(1) if match else "specified"
+                raise RuntimeError(
+                    f"Table '{missing}' does not exist in DuckDB. Available tables: [{tbl_list}]. "
+                    f"Tip: You can query the active dataset using 'parquet_data' or check the tables bar above."
+                ) from ex
+            raise
+
         # DuckDB can return Arrow result directly
         arrow_table = result.to_arrow_table() if hasattr(result, 'to_arrow_table') else result.fetch_arrow_table()
         return pl.from_arrow(arrow_table)

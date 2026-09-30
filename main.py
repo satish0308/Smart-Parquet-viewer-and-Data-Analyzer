@@ -32,6 +32,39 @@ SAMPLE_DIR_PATH = "/mnt/c/Users/satish.hiremath/Desktop/OneDrive - o9 Solutions/
 
 # Global Dataset Registry shared across studio tabs and pop-out window routes
 GLOBAL_DATASETS: dict[str, dict] = {}
+CATALOG_PERSISTENCE_FILE = Path(__file__).parent / ".dataset_catalog.json"
+
+
+def save_catalog_registry(datasets: dict):
+    """Persist loaded datasets list to disk so restarts preserve tables."""
+    if os.environ.get('PYTEST_CURRENT_TEST'):
+        return
+    try:
+        data = []
+        for k, d in datasets.items():
+            data.append({
+                'table_name': d.get('table_name', k),
+                'display_name': d.get('display_name', k),
+                'file_path': d.get('file_path', ''),
+                'file_name': d.get('file_name', ''),
+                'format': d.get('format', 'Parquet'),
+            })
+        with open(CATALOG_PERSISTENCE_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+    except Exception as ex:
+        print(f"Failed to persist dataset catalog: {ex}")
+
+
+def load_catalog_registry() -> list[dict]:
+    """Load persisted dataset entries from disk."""
+    if not CATALOG_PERSISTENCE_FILE.exists():
+        return []
+    try:
+        with open(CATALOG_PERSISTENCE_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return []
+
 
 
 def sanitize_table_name(name_or_filename: str) -> str:
@@ -76,6 +109,7 @@ class DataStudioApp:
         # Multi-File Dataset Registry
         # key: table_name -> {table_name, file_name, file_path, format, metadata, df, size_str, rows, cols}
         self.datasets: dict[str, dict] = GLOBAL_DATASETS
+
         self.active_table: Optional[str] = next(iter(self.datasets.keys())) if self.datasets else None
 
         # Sidebar & Navigation refs
@@ -199,6 +233,22 @@ class DataStudioApp:
         self.lbl_perf_entries = None
         self.txt_perf_log = None
 
+        # Auto-restore persisted catalog if GLOBAL_DATASETS is empty (skip during automated tests)
+        if not self.datasets and not os.environ.get('PYTEST_CURRENT_TEST'):
+            persisted = load_catalog_registry()
+            for entry in persisted:
+                fpath = entry.get('file_path')
+                tbl = entry.get('table_name')
+                if fpath and os.path.exists(fpath):
+                    try:
+                        self.load_dataset_file(fpath, custom_table_name=tbl)
+                    except Exception as ex:
+                        print(f"Failed to auto-restore dataset '{tbl}': {ex}")
+
+        if not self.active_table and self.datasets:
+            self.active_table = next(iter(self.datasets.keys()))
+        self._sync_query_engine_tables()
+
     @property
     def current_df(self) -> Optional[pl.DataFrame]:
         """Get dataframe of current active dataset."""
@@ -212,6 +262,45 @@ class DataStudioApp:
         if self.active_table and self.active_table in self.datasets:
             return self.datasets[self.active_table]['metadata']
         return None
+
+    def _sync_query_engine_tables(self):
+        """Ensure all registered datasets in self.datasets are active in DuckDB query engine."""
+        for tbl_name, d in list(self.datasets.items()):
+            if tbl_name not in self.session.query_engine.get_tables():
+                try:
+                    if d.get('format') == 'Excel':
+                        if d.get('df') is not None and len(d['df']) > 0:
+                            self.session.query_engine.register_table(tbl_name, d['df'])
+                    else:
+                        file_path = d.get('file_path')
+                        if file_path and os.path.exists(file_path):
+                            self.session.query_engine.register_file_view(
+                                tbl_name, file_path, preview_df=d.get('df'), total_rows=d.get('rows')
+                            )
+                        elif d.get('df') is not None and len(d['df']) > 0:
+                            self.session.query_engine.register_table(tbl_name, d['df'])
+                except Exception as ex:
+                    print(f"Error syncing table '{tbl_name}' to DuckDB: {ex}")
+
+        # Also ensure 'parquet_data' points to active table
+        if self.active_table and self.active_table in self.datasets:
+            d = self.datasets[self.active_table]
+            if 'parquet_data' not in self.session.query_engine.get_tables():
+                try:
+                    if d.get('format') == 'Excel':
+                        if d.get('df') is not None and len(d['df']) > 0:
+                            self.session.query_engine.register_table('parquet_data', d['df'])
+                    else:
+                        file_path = d.get('file_path')
+                        if file_path and os.path.exists(file_path):
+                            self.session.query_engine.register_file_view(
+                                'parquet_data', file_path, preview_df=d.get('df'), total_rows=d.get('rows')
+                            )
+                        elif d.get('df') is not None and len(d['df']) > 0:
+                            self.session.query_engine.register_table('parquet_data', d['df'])
+                except Exception as ex:
+                    print(f"Error syncing 'parquet_data' alias to DuckDB: {ex}")
+
 
     def start(self):
         """Build and start the application layout."""
@@ -1037,6 +1126,7 @@ class DataStudioApp:
             self._render_workbook_tabs()
             self._update_sql_tables_bar()
 
+        save_catalog_registry(self.datasets)
         self._log_perf(f"Registered {fmt_name} table '{tbl_name}' (alias '{display_name}') from '{fname}' ({metadata.num_rows:,} rows)")
 
     def set_active_dataset(self, tbl_name: str):
@@ -1103,6 +1193,7 @@ class DataStudioApp:
             self.session.query_engine.unregister_table(tbl_name)
             del self.datasets[tbl_name]
             GLOBAL_DATASETS.pop(tbl_name, None)
+            save_catalog_registry(self.datasets)
 
             if self.active_table == tbl_name:
                 self.active_table = next(iter(self.datasets.keys())) if self.datasets else None
@@ -1164,10 +1255,21 @@ class DataStudioApp:
         # DuckDB registration update
         try:
             self.session.query_engine.unregister_table(old_name)
-            if d['df'] is not None and len(d['df']) > 0:
-                self.session.query_engine.register_table(new_name, d['df'])
+            if d.get('format') == 'Excel':
+                if d.get('df') is not None and len(d['df']) > 0:
+                    self.session.query_engine.register_table(new_name, d['df'])
+            else:
+                file_path = d.get('file_path')
+                if file_path and os.path.exists(file_path):
+                    self.session.query_engine.register_file_view(
+                        new_name, file_path, preview_df=d.get('df'), total_rows=d.get('rows')
+                    )
+                elif d.get('df') is not None and len(d['df']) > 0:
+                    self.session.query_engine.register_table(new_name, d['df'])
         except Exception as ex:
             print(f"Error updating DuckDB table registration: {ex}")
+
+        save_catalog_registry(self.datasets)
 
         # If it was the active table, update active table reference and formula bar
         if self.active_table == old_name:
@@ -2771,6 +2873,7 @@ class DataStudioApp:
             return
 
         try:
+            self._sync_query_engine_tables()
             t0 = time.perf_counter()
             result_df = self.session.query_engine.execute(query)
             elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -2803,7 +2906,21 @@ class DataStudioApp:
             ui.notify(f"Query returned {len(result_df):,} rows in {elapsed_ms:.1f}ms", type='positive')
 
         except Exception as ex:
-            ui.notify(f"SQL Error: {str(ex)}", type='negative')
+            err_msg = str(ex)
+            tables = self.session.query_engine.get_tables()
+            if "does not exist" in err_msg and "Table" in err_msg:
+                tbl_list = ", ".join(f"'{t}'" for t in tables) if tables else "None"
+                match = re.search(r'Table with name (\S+) does not exist', err_msg)
+                missing = match.group(1) if match else "specified"
+                active_hint = f" (Active: '{self.active_table}')" if self.active_table else ""
+                ui.notify(
+                    f"Table '{missing}' not found. Available tables in DuckDB: [{tbl_list}]{active_hint}. You can query using 'parquet_data'.",
+                    type='negative',
+                    close_button='Close',
+                    timeout=9000
+                )
+            else:
+                ui.notify(f"SQL Error: {str(ex)}", type='negative', close_button='Close', timeout=9000)
 
     def _clear_sql_results(self):
         """Clear SQL results table."""

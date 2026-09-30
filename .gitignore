@@ -43,4 +43,6 @@ htmlcov/
 *.log
 /tmp/
 .DS_Store
-Thumbs.db
+# Application Data & Catalog
+.dataset_catalog.json
+*.dataset_catalog.json
