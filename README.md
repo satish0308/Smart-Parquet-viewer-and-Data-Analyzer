@@ -8,7 +8,7 @@
 [![DuckDB](https://img.shields.io/badge/DuckDB-0.10+-yellow.svg)](https://duckdb.org/)
 [![NiceGUI](https://img.shields.io/badge/NiceGUI-2.0+-teal.svg)](https://nicegui.io/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-82%20Passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-91%20Passed-brightgreen.svg)](tests/)
 
 ---
 
@@ -86,6 +86,30 @@ Unlike traditional desktop spreadsheet apps or heavy BI platforms that crash on 
   - **CSV / TSV**: Streaming delimited text exports with custom delimiters and quoting.
   - **JSON & Arrow IPC**: Modern format support for downstream data pipelines.
 - **Flexible Row Slicing**: Export all rows, first N rows, last N rows, or random representative samples.
+
+### 9. 🛠️ Visual Data Wrangling & Pipeline Studio
+- **Interactive Transformation Pipeline**: Sequential GUI steps to Rename, Cast Data Type, Drop Columns, Fill Nulls, Trim Whitespace, and Replace Values.
+- **Polars Formula Builder**: High-performance calculated columns using native Polars expressions (e.g., `col('A') * 0.1`) with live preview.
+- **Multi-Target Code Export**: Generate executable Python (Polars), ANSI SQL Common Table Expressions (CTEs), and dbt models with `{{ ref(...) }}` lineage.
+- **Save as New Table**: Instantly materialize transformed datasets directly into DuckDB and the catalog.
+
+### 10. ⚖️ Dataset Comparison & Snapshot Diff Studio
+- **Schema Drift Detection**: Side-by-side comparison of matching columns, mismatched types, and missing fields between two dataset versions.
+- **Key-Level Mutation Breakdown**: Accurately counts added records, deleted records, and changed cells with automated key detection.
+- **Sample Cell Changes & Drilldown SQL**: Preview modified values (old vs. new) and copy DuckDB drilldown queries.
+
+### 11. 🛡️ PII Detection & Privacy Masking Studio
+- **Automated Scanning**: High-speed regex and Luhn algorithm pattern detection for sensitive emails, phone numbers, credit card numbers, SSNs, and IP addresses.
+- **Privacy Risk Scoring**: Categorizes datasets into Risk Levels (`CRITICAL`, `HIGH`, `MEDIUM`, `CLEAN`).
+- **One-Click Tokenization**: Mask sensitive data via Asterisk Redaction, SHA-256 Cryptographic Hashes (join-safe), Partial Last-4 Masking, or Nullification to create sanitized tables.
+
+### 12. 🗺️ Geospatial Mapping & Time-Series Studio
+- **Interactive Maps**: Auto-detects latitude/longitude coordinate pairs and renders interactive Plotly maps with color scaling.
+- **Time-Series Rollups & Anomaly Detection**: Resample metrics by hour, day, week, month, quarter, or year with moving averages, Bollinger-style confidence envelopes, and statistical anomaly detection.
+
+### 13. ⚡ Engine Scale Manager & Arrow Flight RPC Server
+- **DuckDB Spill-to-Disk RAM Manager**: Set memory ceilings (1GB, 2GB, 4GB, 8GB, 16GB, or uncapped) and temporary disk spill directories to query 100GB+ files on laptops.
+- **Apache Arrow Flight Server**: Background gRPC server streaming tables via zero-copy Arrow Flight into external Jupyter Notebooks, Polars, and BI tools.
 
 ---
 
@@ -175,13 +199,14 @@ docker run -p 8080:8080 -v /path/to/my/data:/data parquet-explorer-fast
 
 ## 🧪 Running Tests
 
-The test suite contains 82+ comprehensive unit and integration tests covering multi-file merging, schema union tolerance, clipboard operations, profiling, and UI flows.
+The test suite contains 91+ comprehensive unit and integration tests covering transformation pipelines, dataset diffing, PII masking, geospatial maps, multi-file merging, schema union tolerance, profiling, and UI flows.
 
 ```bash
 # Run complete test suite
 pytest tests/
 
 # Run specific feature tests
+pytest tests/test_new_studios.py
 pytest tests/test_excel_plus.py
 pytest tests/test_multi_file.py
 pytest tests/test_large_file_and_views.py
@@ -199,13 +224,18 @@ parquet-explorer-fast/
 │   ├── profiler.py         # SIMD multi-threaded column statistics & distribution calculations
 │   ├── quality.py          # Data quality audit & health scorecard engine
 │   ├── viz.py              # Plotly chart generation, axes aggregation, & color theming
-│   └── export.py           # Multi-format streaming data exporter
+│   ├── export.py           # Multi-format streaming data exporter
+│   ├── wrangler.py         # Visual transformation pipeline, formula builder, & code export
+│   ├── diff.py             # Dataset comparison, schema drift, & row mutation diffing
+│   ├── governance.py       # PII detection & vectorized privacy masking engine
+│   └── geo_timeseries.py   # Geospatial map rendering & time-series decomposition
 ├── services/
 │   ├── file_service.py     # File validation, format detection, & temporary storage
+│   ├── flight_server.py    # Apache Arrow Flight RPC server & DuckDB RAM Spill Manager
 │   └── session.py          # Active session management & dataset state tracking
 ├── ui/
 │   └── styles.py           # CSS theme variables, badge styling, & dark-mode styling
-├── tests/                  # Pytest test suite (82+ automated test cases)
+├── tests/                  # Pytest test suite (91+ automated test cases)
 ├── config.py               # Application configuration constants & server parameters
 ├── Dockerfile              # Container deployment image
 ├── environment.yml         # Conda environment definition

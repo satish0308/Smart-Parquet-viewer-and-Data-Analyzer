@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,11 @@ from core.quality import DataQualityAuditor, QualityReport
 from core.profiler import ColumnProfiler
 from core.viz import ChartDataBuilder
 from core.export import ExportService
+from core.wrangler import WranglerEngine, TransformStep, TransformAction
+from core.diff import DatasetDiffer
+from core.governance import PIIGovernanceEngine, PIIType, MaskMethod
+from core.geo_timeseries import GeoTimeSeriesStudio
+from services.flight_server import FlightServiceManager, ScaleRAMManager
 from services.file_service import FileService
 from services.session import SessionState
 from ui.styles import STYLES
@@ -243,6 +249,45 @@ class DataStudioApp:
         self.lbl_perf_entries = None
         self.txt_perf_log = None
 
+        # Next-Gen Studio Services & Refs
+        self.wrangler = WranglerEngine()
+        self.wrangler_steps: list[TransformStep] = []
+        self.differ = DatasetDiffer(self.session.query_engine)
+        self.governance = PIIGovernanceEngine(self.session.query_engine)
+        self.geo_timeseries = GeoTimeSeriesStudio()
+        self.flight_manager = FlightServiceManager(self.session.query_engine)
+        self.ram_manager = ScaleRAMManager(self.session.query_engine)
+
+        # Wrangler Page refs
+        self.lbl_wrangler_table = None
+        self.cmb_wrangler_action = None
+        self.wrangler_params_container = None
+        self.wrangler_steps_container = None
+        self.wrangler_preview_container = None
+        self.txt_wrangler_polars = None
+        self.txt_wrangler_sql = None
+        self.txt_wrangler_dbt = None
+
+        # Diff Page refs
+        self.cmb_diff_table_a = None
+        self.cmb_diff_table_b = None
+        self.cmb_diff_key = None
+        self.container_diff_results = None
+
+        # PII Page refs
+        self.cmb_pii_table = None
+        self.container_pii_results = None
+        self._last_pii_report = None
+
+        # Geo & Time-Series refs
+        self.container_geotime_map = None
+        self.container_geotime_ts = None
+        self.cmb_geo_lat = None
+        self.cmb_geo_lon = None
+        self.cmb_geo_color = None
+        self.cmb_ts_time = None
+        self.cmb_ts_metric = None
+
         # Auto-restore persisted catalog if GLOBAL_DATASETS is empty (skip during automated tests)
         if not self.datasets and not os.environ.get('PYTEST_CURRENT_TEST'):
             persisted = load_catalog_registry()
@@ -386,6 +431,10 @@ class DataStudioApp:
                 with ui.column().classes('w-full gap-0.5'):
                     self._create_nav_item("catalog", "Data Catalog", "inventory_2", "Import & manage datasets")
                     self._create_nav_item("explorer", "Excel++ Studio", "table_chart", "Virtual table preview & search")
+                    self._create_nav_item("wrangler", "Visual Wrangler", "auto_fix_high", "No-code pipeline & formulas")
+                    self._create_nav_item("diff", "Dataset Diff", "compare", "Compare snapshots & schema drift")
+                    self._create_nav_item("pii", "PII & Privacy", "security", "Detection & one-click masking")
+                    self._create_nav_item("geotime", "Geo & Time-Series", "map", "Spatial maps & rolling rollups")
                     self._create_nav_item("quality", "Data Quality & Health", "verified", "Automated audits, anomalies & scores")
                     self._create_nav_item("sql", "SQL Studio", "terminal", "DuckDB queries, history & templates")
                     self._create_nav_item("visualize", "Visualizations", "insights", "Interactive Plotly charts")
@@ -393,7 +442,7 @@ class DataStudioApp:
                     self._create_nav_item("schema", "Schema & Types", "account_tree", "Arrow & Polars data types")
                     self._create_nav_item("row_groups", "Row Groups", "layers", "Physical storage & compression")
                     self._create_nav_item("export", "Export Center", "file_download", "Multi-format data export & notebooks")
-                    self._create_nav_item("telemetry", "Telemetry & Logs", "speed", "Performance metrics")
+                    self._create_nav_item("telemetry", "Telemetry & Scale", "speed", "Performance, RAM & Flight RPC")
 
             # Bottom: System Info
             with ui.column().classes('w-full gap-2 px-2 py-2 border-t border-gray-200 dark:border-gray-800'):
@@ -623,6 +672,10 @@ class DataStudioApp:
         titles = {
             "catalog": "Data Catalog & Ingestion",
             "explorer": "Excel++ Studio & AG Grid",
+            "wrangler": "Visual Data Wrangling & Pipeline Studio",
+            "diff": "Dataset Comparison & Snapshot Diff Studio",
+            "pii": "PII Detection & Privacy Governance Studio",
+            "geotime": "Geospatial Mapping & Time-Series Studio",
             "quality": "Automated Data Quality & Health Scorecard",
             "sql": "DuckDB Multi-Table SQL Studio",
             "visualize": "Visualizations & Plotly Studio",
@@ -630,7 +683,7 @@ class DataStudioApp:
             "schema": "Schema Inspector & Arrow Types",
             "row_groups": "Row Groups & Physical Layout",
             "export": "Export Center & Jupyter Notebooks",
-            "telemetry": "Telemetry & Performance Logs",
+            "telemetry": "Telemetry, RAM & Scale Engine",
         }
         if self.lbl_page_title:
             self.lbl_page_title.set_text(titles.get(page_id, page_id.title()))
@@ -638,6 +691,14 @@ class DataStudioApp:
         # Ensure page-specific data & dropdowns are synchronized on page switch
         if page_id in ('profiler', 'visualize'):
             self._update_dropdown_columns()
+        elif page_id == 'wrangler':
+            self._update_wrangler_ui()
+        elif page_id == 'diff':
+            self._update_diff_dropdowns()
+        elif page_id == 'pii':
+            self._update_pii_ui()
+        elif page_id == 'geotime':
+            self._update_geotime_ui()
         elif page_id == 'schema':
             self._update_schema_tab()
         elif page_id == 'row_groups':
@@ -646,6 +707,8 @@ class DataStudioApp:
             self._update_drawer_column_list()
         elif page_id == 'sql':
             self._update_sql_tables_bar()
+        elif page_id == 'telemetry':
+            self._update_telemetry_ui()
 
     # ==========================================
     # TOP HEADER BAR
@@ -710,6 +773,26 @@ class DataStudioApp:
             self.pages['explorer'] = ui.column().classes('w-full gap-5')
             with self.pages['explorer']:
                 self._render_explorer_page()
+
+            # PAGE: VISUAL WRANGLER & PIPELINE
+            self.pages['wrangler'] = ui.column().classes('w-full gap-5')
+            with self.pages['wrangler']:
+                self._render_wrangler_page()
+
+            # PAGE: DATASET DIFF & COMPARISON
+            self.pages['diff'] = ui.column().classes('w-full gap-5')
+            with self.pages['diff']:
+                self._render_diff_page()
+
+            # PAGE: PII & PRIVACY GOVERNANCE
+            self.pages['pii'] = ui.column().classes('w-full gap-5')
+            with self.pages['pii']:
+                self._render_pii_page()
+
+            # PAGE: GEOSPATIAL & TIME-SERIES
+            self.pages['geotime'] = ui.column().classes('w-full gap-5')
+            with self.pages['geotime']:
+                self._render_geotime_page()
 
             # PAGE 3: DATA QUALITY & HEALTH SCORECARD
             self.pages['quality'] = ui.column().classes('w-full gap-5')
@@ -2772,21 +2855,868 @@ class DataStudioApp:
             self.lbl_export_status = ui.label('').classes('text-xs font-semibold text-emerald-500')
 
     # ==========================================
-    # PAGE 9: TELEMETRY & LOGS
+    # PAGE 9: TELEMETRY & SCALE ENGINE
     # ==========================================
     def _render_telemetry_page(self):
-        """Real-time performance telemetry and logs."""
-        with ui.card().classes('w-full p-5 modern-card gap-4'):
+        """Real-time performance telemetry, RAM Spill Manager, and Apache Arrow Flight RPC."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
             with ui.row().classes('w-full items-center justify-between'):
                 with ui.column().classes('gap-0'):
-                    ui.label('Performance Telemetry & Logs').classes('text-lg font-bold')
-                    ui.label('Track query durations, I/O latency, and memory allocation').classes('text-xs text-gray-500')
+                    ui.label('Telemetry, RAM & Scale Engine').classes('text-lg font-bold')
+                    ui.label('Track query durations, configure DuckDB disk spill ceilings, and stream tables via Arrow Flight RPC').classes('text-xs text-gray-500')
 
                 with ui.row().classes('items-center gap-3'):
                     self.lbl_perf_total = ui.badge('Uptime: 0s', color='primary').props('rounded outline').classes('font-mono text-xs')
                     self.lbl_perf_entries = ui.badge('Logs: 0', color='indigo').props('rounded').classes('font-mono text-xs')
 
+            # Performance Log Box
             self.txt_perf_log = ui.code('Application initialized.\n', language='text').classes('w-full p-4 rounded-xl font-mono text-xs bg-gray-900 text-gray-200 border border-gray-800')
+
+            with ui.row().classes('w-full gap-5 items-stretch flex-wrap md:flex-nowrap'):
+                # 1. Spill-to-Disk RAM Manager Card
+                with ui.card().classes('flex-1 p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-4'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon('memory', size='22px').classes('text-indigo-500')
+                        with ui.column().classes('gap-0'):
+                            ui.label('DuckDB Spill-to-Disk RAM Manager').classes('text-sm font-bold')
+                            ui.label('Enables out-of-core queries over 100GB+ datasets on laptops').classes('text-[11px] text-gray-400')
+
+                    with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                        self.cmb_ram_limit = ui.select(
+                            ['1 GB', '2 GB', '4 GB', '8 GB', '16 GB', 'Uncapped (80% System RAM)'],
+                            value='4 GB',
+                            label='Max RAM Limit'
+                        ).props('dense outlined rounded').classes('w-44 text-xs')
+
+                        self.num_ram_threads = ui.number(
+                            label='Worker Threads',
+                            value=os.cpu_count() or 4,
+                            min=1,
+                            max=64
+                        ).props('dense outlined rounded').classes('w-32 text-xs')
+
+                        self.txt_ram_spill_dir = ui.input(
+                            label='Spill Directory',
+                            value=str(Path(tempfile.gettempdir()) / 'duckdb_spill')
+                        ).props('dense outlined rounded').classes('w-56 text-xs')
+
+                        ui.button('Apply RAM Limits', icon='tune', on_click=self._apply_ram_settings).classes('modern-btn-primary text-xs font-bold')
+
+                    self.container_ram_badges = ui.row().classes('items-center gap-2 pt-1')
+                    self._render_ram_badges()
+
+                # 2. Apache Arrow Flight RPC Server Card
+                with ui.card().classes('flex-1 p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-4'):
+                    with ui.row().classes('w-full items-center justify-between'):
+                        with ui.row().classes('items-center gap-2'):
+                            ui.icon('flight_takeoff', size='22px').classes('text-teal-500')
+                            with ui.column().classes('gap-0'):
+                                ui.label('Apache Arrow Flight RPC Server').classes('text-sm font-bold')
+                                ui.label('Zero-copy streaming into Jupyter Notebooks, Polars & BI').classes('text-[11px] text-gray-400')
+                        self.badge_flight_status = ui.badge('STOPPED', color='gray').props('rounded outline').classes('text-xs font-mono font-bold')
+
+                    with ui.row().classes('w-full items-center justify-between'):
+                        ui.label('Endpoint: grpc://127.0.0.1:8815').classes('text-xs font-mono text-gray-400')
+                        self.btn_flight_toggle = ui.button('Start Flight Server', icon='play_arrow', on_click=self._toggle_flight_server).classes('modern-btn-primary text-xs font-bold')
+
+                    # Client Snippet
+                    with ui.expansion('Client Connection Code (Python / Jupyter)', icon='code').classes('w-full border border-gray-200 dark:border-gray-800 rounded-xl text-xs'):
+                        client_code = FlightServiceManager.get_client_snippet("grpc://127.0.0.1:8815", self.active_table or "my_dataset")
+                        self.txt_flight_snippet = ui.code(client_code, language='python').classes('w-full p-3 font-mono text-xs')
+                        with ui.row().classes('w-full justify-end pt-2'):
+                            ui.button('Copy Snippet', icon='content_copy', on_click=lambda: self._copy_text(self.txt_flight_snippet.content if self.txt_flight_snippet else '')).props('flat dense').classes('brand-badge text-xs')
+
+    def _render_ram_badges(self):
+        """Render active DuckDB RAM setting pills."""
+        if not hasattr(self, 'container_ram_badges') or not self.container_ram_badges:
+            return
+        self.container_ram_badges.clear()
+        stats = self.ram_manager.get_memory_stats()
+        with self.container_ram_badges:
+            ui.badge(f"Max RAM: {stats.get('max_memory', 'Default')}", color='indigo').props('rounded outline').classes('text-[10px] font-mono')
+            ui.badge(f"Threads: {stats.get('threads', '4')}", color='teal').props('rounded outline').classes('text-[10px] font-mono')
+            ui.badge(f"Spill Dir: {Path(stats.get('temp_directory', '/tmp')).name}", color='gray').props('rounded outline').classes('text-[10px] font-mono')
+
+    def _apply_ram_settings(self):
+        """Configure DuckDB memory ceilings and disk spill directory."""
+        val = self.cmb_ram_limit.value if self.cmb_ram_limit else '4 GB'
+        gb_map = {'1 GB': 1.0, '2 GB': 2.0, '4 GB': 4.0, '8 GB': 8.0, '16 GB': 16.0, 'Uncapped (80% System RAM)': 0.0}
+        max_gb = gb_map.get(val, 4.0)
+        threads = int(self.num_ram_threads.value if self.num_ram_threads else 4)
+        spill = self.txt_ram_spill_dir.value if self.txt_ram_spill_dir else None
+
+        res = self.ram_manager.configure_memory(max_memory_gb=max_gb, spill_dir=spill, threads=threads)
+        self._render_ram_badges()
+        ui.notify(f"Configured DuckDB RAM limit: {val}, Threads: {threads}", type='positive')
+
+    def _toggle_flight_server(self):
+        """Start or stop the background Arrow Flight RPC server."""
+        if self.flight_manager.is_running():
+            ok, msg = self.flight_manager.stop()
+            if ok:
+                self.badge_flight_status.set_text('STOPPED')
+                self.badge_flight_status.classes(remove='bg-emerald-500 text-emerald-400', add='text-gray-400')
+                self.btn_flight_toggle.set_text('Start Flight Server')
+                ui.notify(msg, type='info')
+            else:
+                ui.notify(msg, type='negative')
+        else:
+            ok, msg = self.flight_manager.start()
+            if ok:
+                self.badge_flight_status.set_text('RUNNING')
+                self.badge_flight_status.classes(remove='text-gray-400', add='text-emerald-400')
+                self.btn_flight_toggle.set_text('Stop Flight Server')
+                ui.notify(msg, type='positive')
+            else:
+                ui.notify(msg, type='negative')
+
+    def _update_telemetry_ui(self):
+        """Refresh telemetry and RAM badges."""
+        self._render_ram_badges()
+        if hasattr(self, 'txt_flight_snippet') and self.txt_flight_snippet:
+            self.txt_flight_snippet.content = FlightServiceManager.get_client_snippet("grpc://127.0.0.1:8815", self.active_table or "my_dataset")
+
+    # ==========================================
+    # NEXT-GEN STUDIO 1: VISUAL WRANGLER & PIPELINE
+    # ==========================================
+    def _render_wrangler_page(self):
+        """Visual No-Code Data Wrangling & Pipeline Studio."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Visual Data Wrangling & Transformation Pipeline').classes('text-lg font-bold')
+                    ui.label('Construct reusable data cleaning pipelines, formula expressions, and export directly to Polars, SQL, or dbt').classes('text-xs text-gray-500')
+                self.lbl_wrangler_table = ui.badge(self.active_table or 'No dataset', color='indigo').props('rounded outline').classes('text-xs font-mono')
+
+            # Step Creator Bar
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                ui.label('STEP 1: CONFIGURE TRANSFORMATION ACTION').classes('text-[11px] font-bold text-gray-400 tracking-wider')
+                with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                    self.cmb_wrangler_action = ui.select(
+                        [
+                            'Rename Column',
+                            'Cast Data Type',
+                            'Drop Column',
+                            'Fill Null Values',
+                            'Trim String Whitespace',
+                            'Replace Value',
+                            'Filter Rows',
+                            'Calculated Column (Polars Formula)',
+                        ],
+                        value='Rename Column',
+                        label='Transformation Action',
+                        on_change=self._on_wrangler_action_change
+                    ).props('dense outlined rounded').classes('w-72 text-xs')
+
+                    self.wrangler_params_container = ui.row().classes('items-center gap-3 flex-wrap flex-1')
+                    self._on_wrangler_action_change()
+
+                    ui.button('Add Step to Pipeline', icon='add_task', on_click=self._add_wrangler_step).classes('modern-btn-primary text-xs font-bold')
+
+            # Active Pipeline Control Bar
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.label('ACTIVE PIPELINE SEQUENCE').classes('text-xs font-bold text-gray-400 tracking-wider')
+                    self.lbl_wrangler_steps_count = ui.badge('0 Steps', color='indigo').props('rounded outline').classes('text-xs font-mono')
+                with ui.row().classes('items-center gap-2'):
+                    ui.button('Execute Pipeline', icon='play_arrow', on_click=self._execute_wrangler_pipeline).classes('modern-btn-primary text-xs font-bold')
+                    ui.button('Save as New Table', icon='save', on_click=self._save_wrangler_table).props('dense outline rounded').classes('text-xs font-bold text-indigo-500')
+                    ui.button('Clear All Steps', icon='clear_all', on_click=self._clear_wrangler_steps).props('flat dense').classes('text-xs text-rose-500')
+
+            self.wrangler_steps_container = ui.column().classes('w-full gap-2')
+            self._render_wrangler_step_list()
+
+            # Output Tabs: Data Preview & Generated Code
+            with ui.tabs().classes('w-full') as tabs:
+                tab_prev = ui.tab('Data Preview (Polars SIMD)', icon='table_chart')
+                tab_py = ui.tab('Python Script (Polars)', icon='terminal')
+                tab_sql = ui.tab('DuckDB SQL (CTEs)', icon='data_object')
+                tab_dbt = ui.tab('dbt Model', icon='schema')
+
+            with ui.tab_panels(tabs, value=tab_prev).classes('w-full p-0 bg-transparent'):
+                with ui.tab_panel(tab_prev).classes('p-0 pt-3 gap-3'):
+                    self.wrangler_preview_container = ui.column().classes('w-full min-h-[300px]')
+                    with self.wrangler_preview_container:
+                        ui.label('Add transformation steps and click "Execute Pipeline" to see live results preview.').classes('text-xs text-gray-400 italic py-8')
+
+                with ui.tab_panel(tab_py).classes('p-0 pt-3 gap-2'):
+                    with ui.row().classes('w-full justify-between items-center'):
+                        ui.label('Self-contained, production-grade Python script with SIMD vectorized operations.').classes('text-xs text-gray-400')
+                        ui.button('Copy Python Code', icon='content_copy', on_click=lambda: self._copy_text(self.txt_wrangler_polars.content if self.txt_wrangler_polars else '')).props('flat dense').classes('brand-badge text-xs')
+                    self.txt_wrangler_polars = ui.code('# Execute Pipeline to generate code', language='python').classes('w-full p-4 rounded-xl font-mono text-xs')
+
+                with ui.tab_panel(tab_sql).classes('p-0 pt-3 gap-2'):
+                    with ui.row().classes('w-full justify-between items-center'):
+                        ui.label('Zero-copy Common Table Expressions (CTEs) for DuckDB or Snowflake/PostgreSQL.').classes('text-xs text-gray-400')
+                        ui.button('Copy SQL Query', icon='content_copy', on_click=lambda: self._copy_text(self.txt_wrangler_sql.content if self.txt_wrangler_sql else '')).props('flat dense').classes('brand-badge text-xs')
+                    self.txt_wrangler_sql = ui.code('-- Execute Pipeline to generate SQL CTEs', language='sql').classes('w-full p-4 rounded-xl font-mono text-xs')
+
+                with ui.tab_panel(tab_dbt).classes('p-0 pt-3 gap-2'):
+                    with ui.row().classes('w-full justify-between items-center'):
+                        ui.label('Ready-to-deploy dbt transformation model with {{ ref(...) }} lineage.').classes('text-xs text-gray-400')
+                        ui.button('Copy dbt Model', icon='content_copy', on_click=lambda: self._copy_text(self.txt_wrangler_dbt.content if self.txt_wrangler_dbt else '')).props('flat dense').classes('brand-badge text-xs')
+                    self.txt_wrangler_dbt = ui.code('{{ -- Execute Pipeline to generate dbt model }}', language='sql').classes('w-full p-4 rounded-xl font-mono text-xs')
+
+    def _get_current_columns(self) -> list[str]:
+        """Helper to get current column list of active table."""
+        if self.current_df is not None:
+            return list(self.current_df.columns)
+        if self.active_table and self.active_table in self.datasets:
+            d = self.datasets[self.active_table]
+            if d.get('metadata') and d['metadata'].schema:
+                return [c.name for c in d['metadata'].schema]
+        if self.active_table:
+            try:
+                res = self.session.query_engine.execute(f'SELECT * FROM "{self.active_table}" LIMIT 0')
+                return list(res.columns)
+            except Exception:
+                pass
+        return []
+
+    def _on_wrangler_action_change(self):
+        """Dynamically render appropriate input controls for selected wrangler action."""
+        if not hasattr(self, 'wrangler_params_container') or not self.wrangler_params_container:
+            return
+        self.wrangler_params_container.clear()
+        action = self.cmb_wrangler_action.value if self.cmb_wrangler_action else 'Rename Column'
+        cols = self._get_current_columns()
+        first_col = cols[0] if cols else None
+
+        with self.wrangler_params_container:
+            if action == 'Rename Column':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Target Column').props('dense outlined rounded').classes('w-48 text-xs')
+                self.wrangler_param_new = ui.input(label='New Column Name', placeholder='e.g. total_revenue').props('dense outlined rounded').classes('w-48 text-xs')
+            elif action == 'Cast Data Type':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Target Column').props('dense outlined rounded').classes('w-48 text-xs')
+                self.wrangler_param_dtype = ui.select(WranglerEngine.get_supported_dtypes(), value='String', label='Target Type').props('dense outlined rounded').classes('w-40 text-xs')
+            elif action == 'Drop Column':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Column to Remove').props('dense outlined rounded').classes('w-56 text-xs')
+            elif action == 'Fill Null Values':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Target Column').props('dense outlined rounded').classes('w-48 text-xs')
+                self.wrangler_param_strat = ui.select(['constant', 'zero', 'mean', 'forward', 'backward'], value='zero', label='Strategy').props('dense outlined rounded').classes('w-36 text-xs')
+                self.wrangler_param_val = ui.input(label='Fill Value (if constant)', value='0').props('dense outlined rounded').classes('w-44 text-xs')
+            elif action == 'Trim String Whitespace':
+                self.wrangler_param_col = ui.select(['All String Columns'] + cols, value='All String Columns', label='Columns').props('dense outlined rounded').classes('w-52 text-xs')
+                self.wrangler_param_mode = ui.select(['both', 'left', 'right'], value='both', label='Trim Mode').props('dense outlined rounded').classes('w-32 text-xs')
+            elif action == 'Replace Value':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Target Column').props('dense outlined rounded').classes('w-44 text-xs')
+                self.wrangler_param_find = ui.input(label='Find Value', placeholder='Search pattern').props('dense outlined rounded').classes('w-40 text-xs')
+                self.wrangler_param_replace = ui.input(label='Replace With', placeholder='Replacement text').props('dense outlined rounded').classes('w-40 text-xs')
+            elif action == 'Filter Rows':
+                self.wrangler_param_col = ui.select(cols, value=first_col, label='Filter Column').props('dense outlined rounded').classes('w-44 text-xs')
+                self.wrangler_param_op = ui.select(['==', '!=', '>', '>=', '<', '<=', 'contains', 'is_null', 'is_not_null'], value='==', label='Condition').props('dense outlined rounded').classes('w-32 text-xs')
+                self.wrangler_param_val = ui.input(label='Comparison Value', placeholder='value').props('dense outlined rounded').classes('w-40 text-xs')
+            elif action == 'Calculated Column (Polars Formula)':
+                self.wrangler_param_new = ui.input(label='New Column Name', placeholder='e.g. margin_pct').props('dense outlined rounded').classes('w-44 text-xs')
+                self.wrangler_param_expr = ui.input(label='Polars Formula', placeholder="col('A') / col('B') * 100").props('dense outlined rounded').classes('w-72 text-xs font-mono')
+
+    def _add_wrangler_step(self):
+        """Add configured step to pipeline list."""
+        action = self.cmb_wrangler_action.value if self.cmb_wrangler_action else ''
+        step_id = str(len(self.wrangler_steps) + 1)
+        step = None
+
+        if action == 'Rename Column':
+            old_c = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            new_c = (getattr(self, 'wrangler_param_new', None).value or '').strip() if hasattr(self, 'wrangler_param_new') else None
+            if not old_c or not new_c:
+                ui.notify('Please specify both source and new column names', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.RENAME, params={'old_col': old_c, 'new_col': new_c}, description=f"Rename '{old_c}' -> '{new_c}'")
+
+        elif action == 'Cast Data Type':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            dtype = getattr(self, 'wrangler_param_dtype', None).value if hasattr(self, 'wrangler_param_dtype') else 'String'
+            if not col:
+                ui.notify('Please select a column to cast', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.CAST, params={'col': col, 'dtype': dtype}, description=f"Cast '{col}' to {dtype}")
+
+        elif action == 'Drop Column':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            if not col:
+                ui.notify('Please select a column to drop', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.DROP, params={'cols': [col]}, description=f"Drop column '{col}'")
+
+        elif action == 'Fill Null Values':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            strat = getattr(self, 'wrangler_param_strat', None).value if hasattr(self, 'wrangler_param_strat') else 'zero'
+            val = getattr(self, 'wrangler_param_val', None).value if hasattr(self, 'wrangler_param_val') else ''
+            if not col:
+                ui.notify('Please select a column to fill', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.FILL_NULL, params={'col': col, 'strategy': strat, 'value': val}, description=f"Fill nulls in '{col}' ({strat})")
+
+        elif action == 'Trim String Whitespace':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else 'All String Columns'
+            mode = getattr(self, 'wrangler_param_mode', None).value if hasattr(self, 'wrangler_param_mode') else 'both'
+            cols = [] if col == 'All String Columns' else [col]
+            desc = "Trim whitespace in all strings" if not cols else f"Trim whitespace in '{col}'"
+            step = TransformStep(id=step_id, action=TransformAction.TRIM_STRINGS, params={'cols': cols, 'mode': mode}, description=desc)
+
+        elif action == 'Replace Value':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            f_val = getattr(self, 'wrangler_param_find', None).value if hasattr(self, 'wrangler_param_find') else ''
+            r_val = getattr(self, 'wrangler_param_replace', None).value if hasattr(self, 'wrangler_param_replace') else ''
+            if not col or f_val == '':
+                ui.notify('Please specify column and search value', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.REPLACE_VALUE, params={'col': col, 'find_value': f_val, 'replace_value': r_val}, description=f"In '{col}', replace '{f_val}' with '{r_val}'")
+
+        elif action == 'Filter Rows':
+            col = getattr(self, 'wrangler_param_col', None).value if hasattr(self, 'wrangler_param_col') else None
+            op = getattr(self, 'wrangler_param_op', None).value if hasattr(self, 'wrangler_param_op') else '=='
+            val = getattr(self, 'wrangler_param_val', None).value if hasattr(self, 'wrangler_param_val') else ''
+            if not col:
+                ui.notify('Please select a filter column', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.FILTER, params={'col': col, 'op': op, 'value': val}, description=f"Filter rows where '{col}' {op} '{val}'")
+
+        elif action == 'Calculated Column (Polars Formula)':
+            new_c = (getattr(self, 'wrangler_param_new', None).value or '').strip() if hasattr(self, 'wrangler_param_new') else None
+            expr = (getattr(self, 'wrangler_param_expr', None).value or '').strip() if hasattr(self, 'wrangler_param_expr') else None
+            if not new_c or not expr:
+                ui.notify('Please specify new column name and Polars expression formula', type='warning')
+                return
+            step = TransformStep(id=step_id, action=TransformAction.CALCULATED_COL, params={'new_col': new_c, 'expr': expr}, description=f"Formula: '{new_c}' = {expr}")
+
+        if step:
+            self.wrangler_steps.append(step)
+            self._render_wrangler_step_list()
+            ui.notify(f"Added step: {step.description}", type='positive')
+
+    def _render_wrangler_step_list(self):
+        """Render list of active transformation steps with toggle and remove buttons."""
+        if not hasattr(self, 'wrangler_steps_container') or not self.wrangler_steps_container:
+            return
+        self.wrangler_steps_container.clear()
+        if hasattr(self, 'lbl_wrangler_steps_count') and self.lbl_wrangler_steps_count:
+            self.lbl_wrangler_steps_count.set_text(f"{len(self.wrangler_steps)} Steps")
+
+        if not self.wrangler_steps:
+            with self.wrangler_steps_container:
+                ui.label('No transformation steps added yet. Configure an action above to start building your pipeline.').classes('text-xs text-gray-400 italic py-2')
+            return
+
+        with self.wrangler_steps_container:
+            for idx, step in enumerate(self.wrangler_steps):
+                with ui.element('div').classes('w-full flex items-center justify-between p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800'):
+                    with ui.row().classes('items-center gap-3'):
+                        ui.badge(str(idx + 1), color='indigo').props('rounded').classes('text-xs font-mono')
+                        ui.badge(step.action.value.upper(), color='primary').props('rounded outline').classes('text-[10px] font-bold')
+                        ui.label(step.description).classes('text-xs font-semibold')
+                    with ui.row().classes('items-center gap-2'):
+                        cb = ui.checkbox(value=step.enabled).props('dense size="sm"')
+                        cb.on_value_change(lambda e, s=step: setattr(s, 'enabled', e.value))
+                        ui.button(icon='delete', on_click=lambda _, i=idx: self._remove_wrangler_step(i)).props('flat round dense size="sm"').classes('text-rose-400')
+
+    def _remove_wrangler_step(self, idx: int):
+        if 0 <= idx < len(self.wrangler_steps):
+            removed = self.wrangler_steps.pop(idx)
+            self._render_wrangler_step_list()
+            ui.notify(f"Removed step: {removed.description}", type='info')
+
+    def _clear_wrangler_steps(self):
+        self.wrangler_steps.clear()
+        self._render_wrangler_step_list()
+        ui.notify('Cleared all pipeline steps', type='info')
+
+    def _execute_wrangler_pipeline(self):
+        """Execute active transformation steps against active table and display preview."""
+        if not self.active_table:
+            ui.notify('No active dataset loaded', type='warning')
+            return
+
+        df = self.current_df
+        if df is None:
+            try:
+                df = self.session.query_engine.execute(f'SELECT * FROM "{self.active_table}" LIMIT 25000')
+            except Exception as ex:
+                ui.notify(f"Could not load table data: {ex}", type='negative')
+                return
+
+        res_df, err = self.wrangler.apply_pipeline(df, self.wrangler_steps)
+        if err:
+            ui.notify(err, type='negative')
+            return
+
+        self._last_wrangled_df = res_df
+
+        # Generate code scripts
+        if hasattr(self, 'txt_wrangler_polars') and self.txt_wrangler_polars:
+            self.txt_wrangler_polars.content = self.wrangler.generate_polars_code(self.active_table, self.wrangler_steps)
+        if hasattr(self, 'txt_wrangler_sql') and self.txt_wrangler_sql:
+            self.txt_wrangler_sql.content = self.wrangler.generate_sql_code(self.active_table, self.wrangler_steps)
+        if hasattr(self, 'txt_wrangler_dbt') and self.txt_wrangler_dbt:
+            self.txt_wrangler_dbt.content = self.wrangler.generate_dbt_model(self.active_table, self.wrangler_steps)
+
+        # Render Data Preview Table
+        if hasattr(self, 'wrangler_preview_container') and self.wrangler_preview_container:
+            self.wrangler_preview_container.clear()
+            with self.wrangler_preview_container:
+                with ui.row().classes('items-center gap-3 pb-2'):
+                    ui.badge(f"Transformed Rows: {res_df.shape[0]:,}", color='emerald').props('rounded outline').classes('text-xs font-mono')
+                    ui.badge(f"Columns: {res_df.shape[1]}", color='indigo').props('rounded outline').classes('text-xs font-mono')
+                    ui.badge(f"Applied Steps: {sum(1 for s in self.wrangler_steps if s.enabled)}", color='primary').props('rounded outline').classes('text-xs font-mono')
+
+                preview_df = res_df.head(100)
+                columns = [{'name': c, 'label': c, 'field': c, 'sortable': True} for c in preview_df.columns]
+                rows = preview_df.to_dicts()
+                ui.table(columns=columns, rows=rows, pagination={'rowsPerPage': 15}).classes('w-full border border-gray-200 dark:border-gray-800 rounded-xl')
+
+        ui.notify('Pipeline executed successfully!', type='positive')
+
+    def _save_wrangler_table(self):
+        """Save transformed dataframe as a new dataset in catalog and DuckDB."""
+        if not hasattr(self, '_last_wrangled_df') or self._last_wrangled_df is None:
+            self._execute_wrangler_pipeline()
+
+        if not hasattr(self, '_last_wrangled_df') or self._last_wrangled_df is None:
+            ui.notify('Please execute pipeline first', type='warning')
+            return
+
+        base_tbl = self.active_table or 'table'
+        new_name = f"{base_tbl}_clean"
+        counter = 1
+        while new_name in self.datasets:
+            new_name = f"{base_tbl}_clean_{counter}"
+            counter += 1
+
+        self.session.query_engine.register_table(new_name, self._last_wrangled_df)
+        self.datasets[new_name] = {
+            'table_name': new_name,
+            'display_name': new_name,
+            'format': 'Polars Transform',
+            'file_name': f"{new_name}.parquet",
+            'file_path': '',
+            'df': self._last_wrangled_df,
+            'is_multi_file': False,
+        }
+        save_catalog_registry(self.datasets)
+        self.set_active_dataset(new_name)
+        ui.notify(f"Created and activated new table '{new_name}'!", type='positive')
+
+    def _update_wrangler_ui(self):
+        """Synchronize wrangler UI with active table."""
+        if hasattr(self, 'lbl_wrangler_table') and self.lbl_wrangler_table:
+            self.lbl_wrangler_table.set_text(self.active_table or 'No dataset')
+        self._on_wrangler_action_change()
+
+    # ==========================================
+    # NEXT-GEN STUDIO 2: DATASET DIFF & COMPARISON
+    # ==========================================
+    def _render_diff_page(self):
+        """Dataset Comparison & Snapshot Diff Studio."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Dataset Comparison & Snapshot Diff Studio').classes('text-lg font-bold')
+                    ui.label('Compare schema changes, record mutations (added, deleted, modified), and value drift between two tables').classes('text-xs text-gray-500')
+
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                    self.cmb_diff_table_a = ui.select([], label='Base Table (A)').props('dense outlined rounded').classes('w-60 text-xs')
+                    self.cmb_diff_table_b = ui.select([], label='Target / Snapshot (B)').props('dense outlined rounded').classes('w-60 text-xs')
+                    self.cmb_diff_key = ui.select([], label='Key Column (Auto-Detect)').props('dense outlined rounded').classes('w-56 text-xs')
+                    ui.button('Compare Datasets', icon='compare_arrows', on_click=self._execute_dataset_diff).classes('modern-btn-primary text-xs font-bold')
+
+            self.container_diff_results = ui.column().classes('w-full gap-4')
+
+    def _update_diff_dropdowns(self):
+        """Update tables and keys in Diff Studio."""
+        tbls = list(self.datasets.keys())
+        if hasattr(self, 'cmb_diff_table_a') and self.cmb_diff_table_a:
+            self.cmb_diff_table_a.set_options(tbls)
+            if tbls and not self.cmb_diff_table_a.value:
+                self.cmb_diff_table_a.value = tbls[0]
+        if hasattr(self, 'cmb_diff_table_b') and self.cmb_diff_table_b:
+            self.cmb_diff_table_b.set_options(tbls)
+            if len(tbls) > 1 and not self.cmb_diff_table_b.value:
+                self.cmb_diff_table_b.value = tbls[1]
+            elif tbls and not self.cmb_diff_table_b.value:
+                self.cmb_diff_table_b.value = tbls[0]
+
+        cols = self._get_current_columns()
+        if hasattr(self, 'cmb_diff_key') and self.cmb_diff_key:
+            self.cmb_diff_key.set_options(['Auto-Detect'] + cols)
+            if not self.cmb_diff_key.value:
+                self.cmb_diff_key.value = 'Auto-Detect'
+
+    def _execute_dataset_diff(self):
+        """Execute diff comparison between Table A and Table B."""
+        ta = self.cmb_diff_table_a.value if self.cmb_diff_table_a else None
+        tb = self.cmb_diff_table_b.value if self.cmb_diff_table_b else None
+        key_col = self.cmb_diff_key.value if self.cmb_diff_key else None
+        if key_col == 'Auto-Detect':
+            key_col = None
+
+        if not ta or not tb:
+            ui.notify('Please select both Table A and Table B to compare', type='warning')
+            return
+
+        report = self.differ.diff_tables(ta, tb, key_column=key_col)
+
+        if not hasattr(self, 'container_diff_results') or not self.container_diff_results:
+            return
+        self.container_diff_results.clear()
+
+        with self.container_diff_results:
+            # 1. Summary Metrics Strip
+            with ui.element('div').classes('grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3 w-full'):
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Rows in A').classes('text-[11px] text-gray-400')
+                    ui.label(f"{report.rows_a:,}").classes('text-base font-bold')
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Rows in B').classes('text-[11px] text-gray-400')
+                    ui.label(f"{report.rows_b:,}").classes('text-base font-bold')
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Row Delta').classes('text-[11px] text-gray-400')
+                    delta_color = 'text-emerald-500' if report.row_delta >= 0 else 'text-rose-500'
+                    ui.label(f"{report.row_delta:+,} ({report.row_delta_pct:+}%)").classes(f'text-base font-bold {delta_color}')
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Added Keys').classes('text-[11px] text-emerald-400')
+                    ui.label(f"{report.added_keys_count:,}").classes('text-base font-bold text-emerald-500')
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Deleted Keys').classes('text-[11px] text-rose-400')
+                    ui.label(f"{report.deleted_keys_count:,}").classes('text-base font-bold text-rose-500')
+                with ui.element('div').classes('metric-box p-3'):
+                    ui.label('Modified Rows').classes('text-[11px] text-amber-400')
+                    ui.label(f"{report.modified_rows_count:,}").classes('text-base font-bold text-amber-500')
+
+            # 2. Schema Comparison Table
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-2'):
+                ui.label('SCHEMA DRIFT & COLUMN ALIGNMENT').classes('text-xs font-bold text-gray-400 tracking-wider')
+                schema_cols = [
+                    {'name': 'column', 'label': 'Column Name', 'field': 'column', 'sortable': True},
+                    {'name': 'status', 'label': 'Status', 'field': 'status', 'sortable': True},
+                    {'name': 'dtype_a', 'label': 'Type in Table A', 'field': 'dtype_a'},
+                    {'name': 'dtype_b', 'label': 'Type in Table B', 'field': 'dtype_b'},
+                ]
+                schema_rows = [
+                    {'column': c.column, 'status': c.status, 'dtype_a': c.dtype_a or '-', 'dtype_b': c.dtype_b or '-'}
+                    for c in report.column_diffs
+                ]
+                ui.table(columns=schema_cols, rows=schema_rows, pagination={'rowsPerPage': 10}).classes('w-full')
+
+            # 3. Sample Modified Rows
+            if report.sample_changes:
+                with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-2'):
+                    ui.label('SAMPLE MODIFIED VALUES').classes('text-xs font-bold text-gray-400 tracking-wider')
+                    change_cols = [
+                        {'name': 'key_value', 'label': f'Key ({report.key_column})', 'field': 'key_value'},
+                        {'name': 'column', 'label': 'Column Changed', 'field': 'column'},
+                        {'name': 'val_a', 'label': 'Old Value (A)', 'field': 'val_a'},
+                        {'name': 'val_b', 'label': 'New Value (B)', 'field': 'val_b'},
+                    ]
+                    change_rows = [
+                        {'key_value': str(sc.key_value), 'column': sc.column, 'val_a': str(sc.val_a), 'val_b': str(sc.val_b)}
+                        for sc in report.sample_changes[:25]
+                    ]
+                    ui.table(columns=change_cols, rows=change_rows, pagination={'rowsPerPage': 10}).classes('w-full')
+
+            # 4. DuckDB Drilldown SQL Queries
+            with ui.row().classes('w-full items-center justify-between'):
+                ui.label('DUCKDB DRILLDOWN QUERIES').classes('text-xs font-bold text-gray-400 tracking-wider')
+
+            with ui.tabs().classes('w-full') as d_tabs:
+                t_add = ui.tab('Added Rows SQL', icon='add_circle')
+                t_del = ui.tab('Deleted Rows SQL', icon='remove_circle')
+                t_mod = ui.tab('Modified Rows SQL', icon='edit')
+
+            with ui.tab_panels(d_tabs, value=t_add).classes('w-full p-0 bg-transparent'):
+                with ui.tab_panel(t_add).classes('p-0 pt-2 gap-2'):
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('Copy SQL', icon='content_copy', on_click=lambda: self._copy_text(report.drilldown_sql_added)).props('flat dense').classes('brand-badge text-xs')
+                    ui.code(report.drilldown_sql_added or '-- No added rows', language='sql').classes('w-full p-3 font-mono text-xs')
+                with ui.tab_panel(t_del).classes('p-0 pt-2 gap-2'):
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('Copy SQL', icon='content_copy', on_click=lambda: self._copy_text(report.drilldown_sql_deleted)).props('flat dense').classes('brand-badge text-xs')
+                    ui.code(report.drilldown_sql_deleted or '-- No deleted rows', language='sql').classes('w-full p-3 font-mono text-xs')
+                with ui.tab_panel(t_mod).classes('p-0 pt-2 gap-2'):
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('Copy SQL', icon='content_copy', on_click=lambda: self._copy_text(report.drilldown_sql_modified)).props('flat dense').classes('brand-badge text-xs')
+                    ui.code(report.drilldown_sql_modified or '-- No modified rows', language='sql').classes('w-full p-3 font-mono text-xs')
+
+        ui.notify('Dataset comparison completed!', type='positive')
+
+    # ==========================================
+    # NEXT-GEN STUDIO 3: PII & PRIVACY GOVERNANCE
+    # ==========================================
+    def _render_pii_page(self):
+        """PII Detection & Privacy Governance Studio."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('PII Detection & Privacy Governance Studio').classes('text-lg font-bold')
+                    ui.label('Automated regex scanning for sensitive emails, phone numbers, SSNs, credit cards, and one-click tokenization').classes('text-xs text-gray-500')
+
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                    self.cmb_pii_table = ui.select([], label='Target Dataset').props('dense outlined rounded').classes('w-64 text-xs')
+                    ui.button('Scan Table for Sensitive PII', icon='policy', on_click=self._execute_pii_scan).classes('modern-btn-primary text-xs font-bold')
+
+            self.container_pii_results = ui.column().classes('w-full gap-4')
+
+    def _update_pii_ui(self):
+        """Refresh PII target table choices."""
+        tbls = list(self.datasets.keys())
+        if hasattr(self, 'cmb_pii_table') and self.cmb_pii_table:
+            self.cmb_pii_table.set_options(tbls)
+            if self.active_table and self.active_table in tbls:
+                self.cmb_pii_table.value = self.active_table
+            elif tbls and not self.cmb_pii_table.value:
+                self.cmb_pii_table.value = tbls[0]
+
+    def _execute_pii_scan(self):
+        """Scan selected table for PII patterns."""
+        tbl = self.cmb_pii_table.value if self.cmb_pii_table else self.active_table
+        if not tbl or tbl not in self.datasets:
+            ui.notify('Please select a dataset to scan', type='warning')
+            return
+
+        report = self.governance.scan_table(tbl)
+        self._last_pii_report = report
+
+        if not hasattr(self, 'container_pii_results') or not self.container_pii_results:
+            return
+        self.container_pii_results.clear()
+
+        with self.container_pii_results:
+            # Summary Banner
+            with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                with ui.row().classes('w-full items-center justify-between'):
+                    with ui.row().classes('items-center gap-3'):
+                        risk_color = {'CRITICAL': 'negative', 'HIGH': 'warning', 'MEDIUM': 'amber', 'CLEAN': 'positive'}.get(report.risk_level, 'info')
+                        ui.badge(f"RISK: {report.risk_level}", color=risk_color).props('rounded').classes('font-bold text-xs')
+                        ui.label(f"Scanned {report.scanned_columns} columns across {report.total_rows:,} rows").classes('text-xs text-gray-400')
+                    ui.badge(f"{report.pii_columns_count} Flagged Columns", color='indigo').props('rounded outline').classes('font-mono text-xs')
+
+            if not report.findings:
+                with ui.card().classes('w-full p-8 items-center justify-center gap-2'):
+                    ui.icon('verified_user', size='36px').classes('text-emerald-500')
+                    ui.label('No PII or sensitive patterns detected! Dataset is clean.').classes('text-sm font-bold text-emerald-500')
+                return
+
+            # Findings & Masking Controls
+            ui.label('SENSITIVE COLUMNS & MASKING ACTIONS').classes('text-xs font-bold text-gray-400 tracking-wider')
+            self._pii_mask_rules: dict[str, MaskMethod] = {}
+
+            with ui.column().classes('w-full gap-2'):
+                for finding in report.findings:
+                    with ui.element('div').classes('w-full flex items-center justify-between p-3 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 flex-wrap gap-2'):
+                        with ui.row().classes('items-center gap-3'):
+                            ui.badge(finding.detected_type.value, color='negative').props('rounded outline').classes('text-xs font-bold')
+                            with ui.column().classes('gap-0'):
+                                ui.label(finding.column).classes('text-sm font-bold')
+                                samples_str = ", ".join(f"'{s}'" for s in finding.sample_values)
+                                ui.label(f"Matches: {finding.match_pct}% | Samples: {samples_str}").classes('text-[11px] text-gray-400')
+
+                        with ui.row().classes('items-center gap-2'):
+                            sel = ui.select(
+                                [
+                                    MaskMethod.REDACT_ASTERISK.value,
+                                    MaskMethod.HASH_SHA256.value,
+                                    MaskMethod.PARTIAL_LAST_4.value,
+                                    MaskMethod.NULLIFY.value,
+                                ],
+                                value=finding.suggested_mask.value,
+                                label='Masking Method'
+                            ).props('dense outlined rounded').classes('w-56 text-xs')
+                            self._pii_mask_rules[finding.column] = finding.suggested_mask
+                            sel.on_value_change(lambda e, col=finding.column: self._pii_mask_rules.update({col: MaskMethod(e.value)}))
+
+            # Action bar: Apply masking & Register sanitized table
+            with ui.row().classes('w-full items-center justify-between pt-2'):
+                ui.label('Sanitizing replaces sensitive values with deterministic hashes or redact tokens.').classes('text-xs text-gray-400')
+                ui.button('Sanitize & Register Clean Table', icon='security', on_click=self._execute_pii_masking).classes('modern-btn-primary text-xs font-bold')
+
+        ui.notify(f"PII Scan completed: {report.pii_columns_count} columns flagged", type='warning' if report.pii_columns_count else 'positive')
+
+    def _execute_pii_masking(self):
+        """Execute column masking and create clean table."""
+        tbl = self.cmb_pii_table.value if self.cmb_pii_table else self.active_table
+        if not tbl or not hasattr(self, '_pii_mask_rules') or not self._pii_mask_rules:
+            ui.notify('No masking rules configured', type='warning')
+            return
+
+        df = self.current_df
+        if df is None:
+            try:
+                df = self.session.query_engine.execute(f'SELECT * FROM "{tbl}" LIMIT 50000')
+            except Exception as ex:
+                ui.notify(f"Could not load data: {ex}", type='negative')
+                return
+
+        masked_df = self.governance.mask_dataframe(df, self._pii_mask_rules)
+        new_tbl = f"{tbl}_sanitized"
+        self.session.query_engine.register_table(new_tbl, masked_df)
+        self.datasets[new_tbl] = {
+            'table_name': new_tbl,
+            'display_name': new_tbl,
+            'format': 'Sanitized (PII Free)',
+            'file_name': f"{new_tbl}.parquet",
+            'file_path': '',
+            'df': masked_df,
+            'is_multi_file': False,
+        }
+        save_catalog_registry(self.datasets)
+        self.set_active_dataset(new_tbl)
+        ui.notify(f"Sanitized dataset created as '{new_tbl}' and set as active!", type='positive')
+
+    # ==========================================
+    # NEXT-GEN STUDIO 4: GEOSPATIAL & TIME-SERIES
+    # ==========================================
+    def _render_geotime_page(self):
+        """Geospatial Mapping & Time-Series Studio."""
+        with ui.card().classes('w-full p-5 modern-card gap-5'):
+            with ui.row().classes('w-full items-center justify-between'):
+                with ui.column().classes('gap-0'):
+                    ui.label('Geospatial & Time-Series Analytics Studio').classes('text-lg font-bold')
+                    ui.label('Explore coordinate data on maps, resample temporal rollups, and detect anomalies').classes('text-xs text-gray-500')
+
+            with ui.tabs().classes('w-full') as tabs:
+                tab_geo = ui.tab('Geospatial Map', icon='map')
+                tab_ts = ui.tab('Time-Series Decomposition', icon='show_chart')
+
+            with ui.tab_panels(tabs, value=tab_geo).classes('w-full p-0 bg-transparent'):
+                with ui.tab_panel(tab_geo).classes('p-0 pt-3 gap-4'):
+                    with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                        with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                            self.cmb_geo_lat = ui.select([], label='Latitude Column').props('dense outlined rounded').classes('w-52 text-xs')
+                            self.cmb_geo_lon = ui.select([], label='Longitude Column').props('dense outlined rounded').classes('w-52 text-xs')
+                            self.cmb_geo_color = ui.select([], label='Color Metric (Optional)').props('dense outlined rounded').classes('w-52 text-xs')
+                            ui.button('Render Interactive Map', icon='public', on_click=self._execute_geotime_map).classes('modern-btn-primary text-xs font-bold')
+                    self.container_geotime_map = ui.column().classes('w-full min-h-[500px]')
+
+                with ui.tab_panel(tab_ts).classes('p-0 pt-3 gap-4'):
+                    with ui.card().classes('w-full p-4 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl gap-3'):
+                        with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+                            self.cmb_ts_time = ui.select([], label='Time / Date Column').props('dense outlined rounded').classes('w-52 text-xs')
+                            self.cmb_ts_metric = ui.select([], label='Numeric Metric Column').props('dense outlined rounded').classes('w-52 text-xs')
+                            self.cmb_ts_interval = ui.select(['1h', '1d', '1w', '1mo', '1q', '1y'], value='1d', label='Rollup Interval').props('dense outlined rounded').classes('w-36 text-xs')
+                            self.cmb_ts_agg = ui.select(['Sum', 'Mean', 'Min', 'Max', 'Count'], value='Sum', label='Aggregation').props('dense outlined rounded').classes('w-36 text-xs')
+                            ui.button('Analyze & Decompose', icon='auto_graph', on_click=self._execute_geotime_ts).classes('modern-btn-primary text-xs font-bold')
+                    self.container_geotime_ts = ui.column().classes('w-full min-h-[500px]')
+
+    def _update_geotime_ui(self):
+        """Auto-detect spatial and temporal columns and update dropdowns."""
+        cols = self._get_current_columns()
+        df = self.current_df
+
+        # Geo auto-detection
+        spatial = self.geo_timeseries.detect_spatial_columns(df) if df is not None else None
+        if hasattr(self, 'cmb_geo_lat') and self.cmb_geo_lat:
+            self.cmb_geo_lat.set_options(cols)
+            if spatial and spatial.lat_col:
+                self.cmb_geo_lat.value = spatial.lat_col
+            elif cols and not self.cmb_geo_lat.value:
+                self.cmb_geo_lat.value = cols[0]
+
+        if hasattr(self, 'cmb_geo_lon') and self.cmb_geo_lon:
+            self.cmb_geo_lon.set_options(cols)
+            if spatial and spatial.lon_col:
+                self.cmb_geo_lon.value = spatial.lon_col
+            elif len(cols) > 1 and not self.cmb_geo_lon.value:
+                self.cmb_geo_lon.value = cols[1]
+
+        if hasattr(self, 'cmb_geo_color') and self.cmb_geo_color:
+            self.cmb_geo_color.set_options(['None'] + cols)
+            if not self.cmb_geo_color.value:
+                self.cmb_geo_color.value = 'None'
+
+        # Time auto-detection
+        time_cands = self.geo_timeseries.detect_time_dimensions(df) if df is not None else []
+        if hasattr(self, 'cmb_ts_time') and self.cmb_ts_time:
+            self.cmb_ts_time.set_options(cols)
+            if time_cands:
+                self.cmb_ts_time.value = time_cands[0].time_col
+            elif cols and not self.cmb_ts_time.value:
+                self.cmb_ts_time.value = cols[0]
+
+        if hasattr(self, 'cmb_ts_metric') and self.cmb_ts_metric:
+            self.cmb_ts_metric.set_options(cols)
+            if time_cands and time_cands[0].numeric_cols:
+                self.cmb_ts_metric.value = time_cands[0].numeric_cols[0]
+            elif cols and not self.cmb_ts_metric.value:
+                self.cmb_ts_metric.value = cols[0]
+
+    def _execute_geotime_map(self):
+        """Render geospatial Plotly Map."""
+        lat = self.cmb_geo_lat.value if self.cmb_geo_lat else None
+        lon = self.cmb_geo_lon.value if self.cmb_geo_lon else None
+        col = self.cmb_geo_color.value if self.cmb_geo_color and self.cmb_geo_color.value != 'None' else None
+
+        if not lat or not lon:
+            ui.notify('Please select both Latitude and Longitude columns', type='warning')
+            return
+
+        df = self.current_df
+        if df is None:
+            try:
+                df = self.session.query_engine.execute(f'SELECT * FROM "{self.active_table}" LIMIT 10000')
+            except Exception as ex:
+                ui.notify(f"Could not load data: {ex}", type='negative')
+                return
+
+        fig = self.geo_timeseries.create_geo_map(df, lat, lon, color_col=col, dark_mode=self.dark_mode.value)
+        if hasattr(self, 'container_geotime_map') and self.container_geotime_map:
+            self.container_geotime_map.clear()
+            with self.container_geotime_map:
+                ui.plotly(fig).classes('w-full h-[550px]')
+        ui.notify('Interactive map rendered!', type='positive')
+
+    def _execute_geotime_ts(self):
+        """Execute time-series rollup, rolling moving average, and anomaly detection."""
+        t_col = self.cmb_ts_time.value if self.cmb_ts_time else None
+        m_col = self.cmb_ts_metric.value if self.cmb_ts_metric else None
+        interval = self.cmb_ts_interval.value if hasattr(self, 'cmb_ts_interval') and self.cmb_ts_interval else '1d'
+        agg = (self.cmb_ts_agg.value if hasattr(self, 'cmb_ts_agg') and self.cmb_ts_agg else 'Sum').lower()
+
+        if not t_col or not m_col:
+            ui.notify('Please select Time and Metric columns', type='warning')
+            return
+
+        df = self.current_df
+        if df is None:
+            try:
+                df = self.session.query_engine.execute(f'SELECT * FROM "{self.active_table}" LIMIT 50000')
+            except Exception as ex:
+                ui.notify(f"Could not load data: {ex}", type='negative')
+                return
+
+        try:
+            fig, res_df, anomalies = self.geo_timeseries.resample_and_decompose(
+                df,
+                time_col=t_col,
+                metric_col=m_col,
+                rollup_interval=interval,
+                agg_func=agg,
+                dark_mode=self.dark_mode.value
+            )
+            if hasattr(self, 'container_geotime_ts') and self.container_geotime_ts:
+                self.container_geotime_ts.clear()
+                with self.container_geotime_ts:
+                    with ui.row().classes('items-center gap-2 pb-2'):
+                        ui.badge(f"{res_df.shape[0]:,} Periods", color='indigo').props('rounded outline').classes('text-xs font-mono')
+                        ui.badge(f"{anomalies} Anomalies Detected", color='negative' if anomalies > 0 else 'positive').props('rounded outline').classes('text-xs font-bold')
+                    ui.plotly(fig).classes('w-full h-[550px]')
+            ui.notify('Time-series decomposition generated!', type='positive')
+        except Exception as ex:
+            ui.notify(f"Time-series error: {str(ex)}", type='negative')
+
+    def _copy_text(self, text: str, msg: str = "Copied to clipboard!"):
+        """Helper to copy text to user clipboard."""
+        if not text:
+            return
+        try:
+            ui.run_javascript(f'navigator.clipboard.writeText({json.dumps(text)});')
+        except Exception:
+            pass
+        try:
+            ui.notify(msg, type='positive')
+        except Exception:
+            pass
 
     # ==========================================
     # DATA VIEWS UPDATERS
