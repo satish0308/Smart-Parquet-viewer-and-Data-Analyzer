@@ -380,3 +380,30 @@ def test_column_selection_drawer_none_and_text():
     app._select_text_columns()
     assert app.selected_columns == {"Department", "Quarter"}
 
+
+def test_column_search_filter_in_drawer():
+    """Verify that searching in the Column Projection drawer filters the displayed columns list."""
+    app = DataStudioApp()
+    app.start()
+
+    app.load_dataset_file("sample_data/budget.xlsx")
+    tbl = next(k for k, d in app.datasets.items() if d['format'] == 'Excel')
+    app.set_active_dataset(tbl)
+
+    # 1. Without search: all 5 columns displayed
+    assert len(app.col_checkboxes) == 5
+    assert set(app.col_checkboxes.keys()) == {"Department", "Quarter", "Budget_USD", "Actual_USD", "Headcount"}
+
+    # 2. Filter with 'usd': only 2 columns displayed
+    app._update_drawer_column_list(term="usd")
+    assert len(app.col_checkboxes) == 2
+    assert set(app.col_checkboxes.keys()) == {"Budget_USD", "Actual_USD"}
+
+    # 3. Filter with non-matching term 'DAA': 0 columns displayed
+    app._update_drawer_column_list(term="DAA")
+    assert len(app.col_checkboxes) == 0
+
+    # 4. Clear search: all 5 columns restored
+    app._update_drawer_column_list(term="")
+    assert len(app.col_checkboxes) == 5
+

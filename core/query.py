@@ -1,6 +1,6 @@
 """SQL query engine using DuckDB with Polars backend."""
 
-from typing import Optional
+from typing import Optional, Union
 from pathlib import Path
 import re
 
@@ -48,7 +48,7 @@ class SQLQueryEngine:
     def register_file_view(
         self,
         name: str,
-        file_path: str,
+        file_path: Union[str, list[str]],
         preview_df: Optional[pl.DataFrame] = None,
         total_rows: Optional[int] = None,
     ):
@@ -56,24 +56,45 @@ class SQLQueryEngine:
         if self._conn is None:
             self._conn = duckdb.connect()
 
-        clean_path = str(Path(file_path).resolve())
-        escaped_path = clean_path.replace("'", "''")
+        if isinstance(file_path, (list, tuple)):
+            clean_paths = [str(Path(p).resolve()) for p in file_path]
+            first_path = clean_paths[0] if clean_paths else ""
+            escaped_items = ["'" + p.replace("'", "''") + "'" for p in clean_paths]
+            escaped_list = "[" + ", ".join(escaped_items) + "]"
 
-        if clean_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
-            sep = '\t' if clean_path.lower().endswith('.tsv') else ','
-            self._conn.execute(
-                f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true);'
-            )
-        elif clean_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
-            self._conn.execute(
-                f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\');'
-            )
+            if first_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                sep = '\t' if first_path.lower().endswith('.tsv') else ','
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto({escaped_list}, delim=\'{sep}\', header=true, null_padding=true, ignore_errors=true, union_by_name=true);'
+                )
+            elif first_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto({escaped_list}, union_by_name=true);'
+                )
+            else:
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet({escaped_list}, union_by_name=true);'
+                )
+            self._file_views[name] = clean_paths
         else:
-            self._conn.execute(
-                f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\');'
-            )
+            clean_path = str(Path(file_path).resolve())
+            escaped_path = clean_path.replace("'", "''")
 
-        self._file_views[name] = clean_path
+            if clean_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                sep = '\t' if clean_path.lower().endswith('.tsv') else ','
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true, null_padding=true, ignore_errors=true, union_by_name=true);'
+                )
+            elif clean_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\', union_by_name=true);'
+                )
+            else:
+                self._conn.execute(
+                    f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\', union_by_name=true);'
+                )
+            self._file_views[name] = clean_path
+
 
         # If preview_df is provided, store for column normalization & schema checks
         if preview_df is not None:
@@ -155,8 +176,12 @@ class SQLQueryEngine:
 
         return clean
 
-    def execute(self, query: str) -> pl.DataFrame:
-        """Execute a SQL query and return results as Polars DataFrame."""
+    def execute(self, query: str, max_rows: Optional[int] = None) -> pl.DataFrame:
+        """Execute a SQL query and return results as Polars DataFrame.
+
+        If max_rows is provided, uses streaming arrow reader to fetch only up to max_rows
+        without loading the entire result into memory, preventing event loop blocking and connection loss.
+        """
         if self._conn is None:
             self._conn = duckdb.connect()
 
@@ -174,16 +199,30 @@ class SQLQueryEngine:
                 self._conn.execute(f'SELECT 1 FROM "{name}" LIMIT 0')
             except Exception:
                 try:
-                    escaped_path = str(file_path).replace("'", "''")
-                    if file_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
-                        sep = '\t' if file_path.lower().endswith('.tsv') else ','
-                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true);')
-                    elif file_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
-                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\');')
+                    if isinstance(file_path, (list, tuple)):
+                        clean_paths = [str(Path(p).resolve()) for p in file_path]
+                        first_path = clean_paths[0] if clean_paths else ""
+                        escaped_items = ["'" + p.replace("'", "''") + "'" for p in clean_paths]
+                        escaped_list = "[" + ", ".join(escaped_items) + "]"
+                        if first_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                            sep = '\t' if first_path.lower().endswith('.tsv') else ','
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto({escaped_list}, delim=\'{sep}\', header=true, null_padding=true, ignore_errors=true, union_by_name=true);')
+                        elif first_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto({escaped_list}, union_by_name=true);')
+                        else:
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet({escaped_list}, union_by_name=true);')
                     else:
-                        self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\');')
+                        escaped_path = str(file_path).replace("'", "''")
+                        if file_path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                            sep = '\t' if file_path.lower().endswith('.tsv') else ','
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_csv_auto(\'{escaped_path}\', delim=\'{sep}\', header=true, null_padding=true, ignore_errors=true, union_by_name=true);')
+                        elif file_path.lower().endswith(('.json', '.jsonl', '.ndjson')):
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_json_auto(\'{escaped_path}\', union_by_name=true);')
+                        else:
+                            self._conn.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM read_parquet(\'{escaped_path}\', union_by_name=true);')
                 except Exception:
                     pass
+
 
         normalized_query = self.normalize_query(query)
         try:
@@ -200,6 +239,29 @@ class SQLQueryEngine:
                     f"Tip: You can query the active dataset using 'parquet_data' or check the tables bar above."
                 ) from ex
             raise
+
+        if max_rows is not None and max_rows > 0:
+            try:
+                reader = result.to_arrow_reader(batch_size=max_rows)
+                batches = []
+                count = 0
+                while count < max_rows:
+                    try:
+                        batch = reader.read_next_batch()
+                        batches.append(batch)
+                        count += batch.num_rows
+                    except StopIteration:
+                        break
+                if batches:
+                    import pyarrow as pa
+                    arrow_table = pa.Table.from_batches(batches)
+                    if len(arrow_table) > max_rows:
+                        arrow_table = arrow_table.slice(0, max_rows)
+                    return pl.from_arrow(arrow_table)
+                else:
+                    return pl.DataFrame()
+            except Exception:
+                pass
 
         # DuckDB can return Arrow result directly
         arrow_table = result.to_arrow_table() if hasattr(result, 'to_arrow_table') else result.fetch_arrow_table()

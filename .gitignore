@@ -5,7 +5,18 @@ __pycache__/
 *.so
 .Python
 
-# Environments
+# Environments & Secrets
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.cert
+*.crt
+id_rsa
+id_rsa.pub
+credentials.json
+secrets.json
 venv/
 .venv/
 env/

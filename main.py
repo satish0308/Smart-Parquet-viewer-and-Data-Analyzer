@@ -46,8 +46,10 @@ def save_catalog_registry(datasets: dict):
                 'table_name': d.get('table_name', k),
                 'display_name': d.get('display_name', k),
                 'file_path': d.get('file_path', ''),
+                'file_paths': d.get('file_paths', []),
                 'file_name': d.get('file_name', ''),
                 'format': d.get('format', 'Parquet'),
+                'is_multi_file': d.get('is_multi_file', False),
             })
         with open(CATALOG_PERSISTENCE_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
@@ -55,8 +57,11 @@ def save_catalog_registry(datasets: dict):
         print(f"Failed to persist dataset catalog: {ex}")
 
 
+
 def load_catalog_registry() -> list[dict]:
     """Load persisted dataset entries from disk."""
+    if os.environ.get('PYTEST_CURRENT_TEST'):
+        return []
     if not CATALOG_PERSISTENCE_FILE.exists():
         return []
     try:
@@ -178,10 +183,13 @@ class DataStudioApp:
         # Data Catalog Page refs
         self.multi_uploader = None
         self.txt_upload_table_name = None
+        self.chk_combine_multi_files = None
+        self.chk_scan_combine = None
         self.container_dataset_cards = None
         self.txt_scan_path = None
         self.txt_scan_alias = None
         self.lbl_catalog_count = None
+
 
         # Data Explorer Page refs (legacy)
         self.datatable = None
@@ -237,17 +245,30 @@ class DataStudioApp:
         if not self.datasets and not os.environ.get('PYTEST_CURRENT_TEST'):
             persisted = load_catalog_registry()
             for entry in persisted:
-                fpath = entry.get('file_path')
+                fpaths = entry.get('file_paths') or entry.get('file_path')
                 tbl = entry.get('table_name')
-                if fpath and os.path.exists(fpath):
+                if isinstance(fpaths, list) and len(fpaths) > 1:
+                    existing_paths = [p for p in fpaths if os.path.exists(p)]
+                    if existing_paths:
+                        try:
+                            self.load_dataset_files(existing_paths, custom_table_name=tbl)
+                        except Exception as ex:
+                            print(f"Failed to auto-restore multi-file dataset '{tbl}': {ex}")
+                elif isinstance(fpaths, str) and os.path.exists(fpaths):
                     try:
-                        self.load_dataset_file(fpath, custom_table_name=tbl)
+                        self.load_dataset_file(fpaths, custom_table_name=tbl)
+                    except Exception as ex:
+                        print(f"Failed to auto-restore dataset '{tbl}': {ex}")
+                elif isinstance(fpaths, list) and len(fpaths) == 1 and os.path.exists(fpaths[0]):
+                    try:
+                        self.load_dataset_file(fpaths[0], custom_table_name=tbl)
                     except Exception as ex:
                         print(f"Failed to auto-restore dataset '{tbl}': {ex}")
 
         if not self.active_table and self.datasets:
             self.active_table = next(iter(self.datasets.keys()))
         self._sync_query_engine_tables()
+
 
     @property
     def current_df(self) -> Optional[pl.DataFrame]:
@@ -393,7 +414,7 @@ class DataStudioApp:
             # Search columns input
             self.txt_column_search = ui.input(
                 placeholder='Search columns...',
-                on_change=lambda _: self._update_drawer_column_list()
+                on_change=lambda e: self._update_drawer_column_list(e.value)
             ).props('dense outlined rounded clearable').classes('w-full text-xs')
 
             # Bulk Actions
@@ -410,7 +431,7 @@ class DataStudioApp:
             self.container_drawer_columns = ui.column().classes('w-full flex-1 overflow-y-auto gap-1 pr-1')
             self._update_drawer_column_list()
 
-    def _update_drawer_column_list(self):
+    def _update_drawer_column_list(self, term: Optional[str] = None):
         """Populate column checkboxes in right drawer based on active dataset."""
         if not self.container_drawer_columns:
             return
@@ -426,7 +447,10 @@ class DataStudioApp:
             return
 
         all_cols = list(df.columns)
-        search_term = (self.txt_column_search.value or "").strip().lower() if self.txt_column_search else ""
+        if term is not None:
+            search_term = str(term).strip().lower()
+        else:
+            search_term = (self.txt_column_search.value or "").strip().lower() if self.txt_column_search else ""
 
         # Initialize selected_columns if empty
         if not self.selected_columns:
@@ -441,10 +465,12 @@ class DataStudioApp:
         dtypes = {name: str(dtype) for name, dtype in zip(df.columns, df.dtypes)}
 
         with self.container_drawer_columns:
+            matching_count = 0
             for col in all_cols:
                 if search_term and search_term not in col.lower():
                     continue
 
+                matching_count += 1
                 col_type = dtypes.get(col, '')
                 is_num = any(t in col_type.lower() for t in ('int', 'float', 'decimal', 'numeric'))
                 badge_color = 'emerald' if is_num else ('purple' if 'date' in col_type.lower() or 'time' in col_type.lower() else 'indigo')
@@ -458,6 +484,9 @@ class DataStudioApp:
                     self.col_checkboxes[col] = chk
 
                     ui.badge(col_type, color=badge_color).props('rounded outline').classes('text-[9px] px-1 py-0 ml-1')
+
+            if matching_count == 0 and search_term:
+                ui.label(f"No columns matching '{search_term}'").classes("text-xs text-gray-400 p-2 italic")
 
     def _on_column_checkbox_change(self, col: str, is_checked: bool):
         """Update selected columns set when a checkbox is toggled."""
@@ -732,15 +761,25 @@ class DataStudioApp:
                         ).props('dense outlined flat rounded').classes('w-full')
                         self.multi_uploader.on('added', self._on_upload_files_added)
 
-                        # Step 2: Meaningful Table Name / Alias Input
-                        with ui.card().classes('w-full p-3 bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 rounded-xl gap-1.5 shadow-sm'):
+                        # Step 2: Meaningful Table Name / Alias Input & Merge Settings
+                        with ui.card().classes('w-full p-3 bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 rounded-xl gap-2 shadow-sm'):
                             with ui.row().classes('w-full items-center justify-between'):
-                                ui.label('STEP 2: TABLE NAME / ALIAS (RECOMMENDED)').classes('text-[11px] font-bold text-indigo-600 dark:text-indigo-400 tracking-wider')
+                                ui.label('STEP 2: TABLE NAME & MERGE SETTINGS').classes('text-[11px] font-bold text-indigo-600 dark:text-indigo-400 tracking-wider')
                                 ui.badge('CUSTOMIZABLE', color='indigo').props('rounded text-[9px] font-bold')
 
                             self.txt_upload_table_name = ui.input(
-                                placeholder='Type meaningful table name (e.g. sales, fact_download, budget)...'
+                                placeholder='Type meaningful table name (e.g. sales, rfid, fact_download)...'
                             ).props('dense outlined rounded clearable bg-white dark:bg-gray-900').classes('w-full text-xs font-mono')
+
+                            with ui.row().classes('w-full items-center justify-between pt-0.5'):
+                                with ui.row().classes('items-center gap-1.5'):
+                                    self.chk_combine_multi_files = ui.switch(
+                                        'Merge multi-files into 1 single table',
+                                        value=True
+                                    ).props('dense').classes('text-xs font-semibold text-indigo-600 dark:text-indigo-400')
+                                    with ui.badge('RECOMMENDED', color='emerald').props('rounded text-[9px] font-bold'):
+                                        ui.tooltip('When selecting multiple partition parts (part-00000, part-00001, etc.), merge them into 1 unified table in DuckDB & AG Grid instead of multiple tables.')
+
                             ui.label('💡 Name this table here so tabs, SQL queries, and views use this clean name instead of raw system file hashes.').classes('text-[11px] text-gray-500 dark:text-gray-400')
                             ui.label('⚡ For large files (>500 MB), use the Local File / Folder Scanner on the right for instant 0-second memory-mapped loading without uploading.').classes('text-[11px] text-amber-500/90 font-medium')
 
@@ -771,10 +810,14 @@ class DataStudioApp:
                                 ).props('dense outlined rounded clearable').classes('w-28 text-xs font-mono')
 
                             with ui.row().classes('w-full items-center justify-between'):
+                                self.chk_scan_combine = ui.switch(
+                                    'Merge folder files into 1 table',
+                                    value=True
+                                ).props('dense').classes('text-xs font-semibold text-indigo-600 dark:text-indigo-400')
                                 ui.button('Scan & Import', icon='folder_open', on_click=self._scan_and_load_path).classes('modern-btn-primary text-xs font-bold px-3 py-1.5')
-                                ui.label('💡 Auto-scans .parquet, .csv, and .xlsx').classes('text-[11px] text-gray-400')
 
                             ui.label('⚡ Instant zero-copy loading for huge files (GBs / 100M+ rows). Supports Windows (C:\\...) and Linux paths.').classes('text-[10px] text-amber-500/90 font-medium leading-tight')
+
 
             # Active Datasets Gallery
             with ui.column().classes('w-full gap-3 mt-2'):
@@ -801,11 +844,23 @@ class DataStudioApp:
         try:
             files = getattr(e, 'args', None) or []
             if files and isinstance(files, list):
-                first = files[0]
-                fname = first.get('name') if isinstance(first, dict) else str(first)
-                if fname and self.txt_upload_table_name:
-                    suggested = sanitize_table_name(fname)
-                    self.txt_upload_table_name.value = suggested
+                if len(files) > 1:
+                    fnames = [f.get('name') if isinstance(f, dict) else str(f) for f in files]
+                    stripped = [re.sub(r'(\.snappy)?\.(parquet|csv|tsv|xlsx|xls|jsonl|ndjson|json|gz)$', '', b, flags=re.I) for b in fnames]
+                    common = os.path.commonprefix(stripped).strip('_- .')
+                    if len(common) >= 3 and not common.lower().startswith(('part_0', 'part-0')):
+                        suggested = sanitize_table_name(common)
+                    else:
+                        suggested = sanitize_table_name(f"{stripped[0]}_merged")
+                    if self.txt_upload_table_name:
+                        self.txt_upload_table_name.value = suggested
+                    ui.notify(f"Staged {len(files)} files. Ready to merge into table '{suggested}'.", type='info')
+                else:
+                    first = files[0]
+                    fname = first.get('name') if isinstance(first, dict) else str(first)
+                    if fname and self.txt_upload_table_name:
+                        suggested = sanitize_table_name(fname)
+                        self.txt_upload_table_name.value = suggested
         except Exception as ex:
             print(f"Error suggesting upload name: {ex}")
 
@@ -855,17 +910,25 @@ class DataStudioApp:
                 is_json = (d['format'] == 'JSON')
                 badge_fmt_cls = 'badge-excel' if is_excel else ('badge-csv' if is_csv else ('badge-json' if is_json else 'badge-parquet'))
 
+                is_multi = d.get('is_multi_file', False)
+                file_count = len(d.get('file_paths', [])) if is_multi else 1
+                fmt_badge_str = f"{d['format']} • {file_count} files" if is_multi else d['format']
+
                 with ui.element('div').classes(f"{card_cls} flex flex-col justify-between gap-3 min-w-0 overflow-hidden"):
                     # Card Header
                     with ui.row().classes('w-full items-center justify-between min-w-0'):
                         with ui.row().classes('items-center gap-1.5 overflow-hidden flex-1 min-w-0 mr-1'):
-                            ui.badge(d['format']).props('rounded').classes(f"{badge_fmt_cls} text-[10px] font-extrabold flex-shrink-0")
+                            ui.badge(fmt_badge_str).props('rounded').classes(f"{badge_fmt_cls} text-[10px] font-extrabold flex-shrink-0")
                             display_title = d.get('display_name') or tbl_name
                             ui.label(display_title).classes('font-bold text-xs truncate flex-1 min-w-0')
                             with ui.tooltip():
                                 ui.label(f"Display Name: {display_title}")
                                 ui.label(f"SQL Table: {tbl_name}")
-                                ui.label(f"Original File: {d['file_name']}")
+                                if is_multi:
+                                    ui.label(f"Unified table merged from {file_count} files")
+                                else:
+                                    ui.label(f"Original File: {d['file_name']}")
+
 
                         if is_active:
                             ui.badge('ACTIVE', color='emerald').props('rounded font-bold').classes('text-[10px] flex-shrink-0')
@@ -903,10 +966,10 @@ class DataStudioApp:
                                 ui.tooltip('Remove Dataset')
 
     # ==========================================
-    # FILE INGESTION LOGIC (DEDUPLICATED)
+    # FILE INGESTION LOGIC (DEDUPLICATED & MULTI-FILE AWARE)
     # ==========================================
     async def _handle_multi_upload(self, e):
-        """Handle batch file uploads from staging uploader."""
+        """Handle batch file uploads from staging uploader, supporting unified multi-file merge."""
         async with self._upload_lock:
             temp_dir = Path("/tmp/data_uploads")
             temp_dir.mkdir(parents=True, exist_ok=True)
@@ -918,27 +981,53 @@ class DataStudioApp:
             if not files:
                 return
 
-            self._update_status(f'Ingesting {len(files)} file(s)...', 'warning')
+            self._update_status(f'Receiving {len(files)} file(s)...', 'warning')
             loaded_count = 0
 
             custom_alias = None
             if hasattr(self, 'txt_upload_table_name') and self.txt_upload_table_name and self.txt_upload_table_name.value:
                 custom_alias = self.txt_upload_table_name.value.strip()
 
+            saved_paths = []
             for idx, f_item in enumerate(files):
-                filename = getattr(f_item, 'name', None) or getattr(f_item, 'filename', 'dataset')
+                filename = getattr(f_item, 'name', None) or getattr(f_item, 'filename', f'dataset_{idx+1}')
                 dest_path = str(temp_dir / filename)
                 try:
                     await f_item.save(dest_path)
+                    saved_paths.append(dest_path)
+                except Exception as ex:
+                    print(f"Upload error saving {filename}: {ex}")
+                    ui.notify(f"Error saving {filename}: {str(ex)}", type='negative')
+
+            if not saved_paths:
+                self._update_status('Ready', 'positive')
+                return
+
+            combine = True
+            if hasattr(self, 'chk_combine_multi_files') and self.chk_combine_multi_files is not None:
+                combine = bool(self.chk_combine_multi_files.value)
+
+            if combine and len(saved_paths) > 1:
+                self._update_status(f'Merging {len(saved_paths)} files into single unified table...', 'warning')
+                try:
+                    await run.io_bound(self.load_dataset_files, saved_paths, custom_table_name=custom_alias)
+                    loaded_count = 1
+                except Exception as ex:
+                    print(f"Error merging multi-file upload: {ex}")
+                    ui.notify(f"Error combining files into single table: {str(ex)}", type='negative')
+            else:
+                for idx, dest_path in enumerate(saved_paths):
+                    fname = os.path.basename(dest_path)
                     target_alias = None
                     if custom_alias:
-                        target_alias = custom_alias if len(files) == 1 else f"{custom_alias}_{idx+1}"
-                    self._update_status(f'Ingesting {filename} into DuckDB & registry...', 'warning')
-                    await run.io_bound(self.load_dataset_file, dest_path, custom_table_name=target_alias)
-                    loaded_count += 1
-                except Exception as ex:
-                    print(f"Upload error for {filename}: {ex}")
-                    ui.notify(f"Error loading {filename}: {str(ex)}", type='negative')
+                        target_alias = custom_alias if len(saved_paths) == 1 else f"{custom_alias}_{idx+1}"
+                    self._update_status(f'Ingesting {fname} into DuckDB & registry...', 'warning')
+                    try:
+                        await run.io_bound(self.load_dataset_file, dest_path, custom_table_name=target_alias)
+                        loaded_count += 1
+                    except Exception as ex:
+                        print(f"Upload error for {fname}: {ex}")
+                        ui.notify(f"Error loading {fname}: {str(ex)}", type='negative')
 
             if hasattr(self, 'txt_upload_table_name') and self.txt_upload_table_name:
                 self.txt_upload_table_name.value = ''
@@ -951,7 +1040,10 @@ class DataStudioApp:
 
             self._update_status('Ready', 'positive')
             if loaded_count > 0:
-                ui.notify(f"Successfully imported {loaded_count} dataset(s) into memory & DuckDB!", type='positive')
+                if combine and len(saved_paths) > 1:
+                    ui.notify(f"Successfully merged {len(saved_paths)} files into single unified table!", type='positive')
+                else:
+                    ui.notify(f"Successfully imported {loaded_count} dataset(s) into memory & DuckDB!", type='positive')
                 # Navigate straight to Excel++ Studio so the user sees their meaningful table immediately!
                 self.navigate_to('explorer')
 
@@ -992,17 +1084,166 @@ class DataStudioApp:
                 ui.notify(f'No .parquet, .csv, or .xlsx files found in {p}', type='warning')
                 return
 
-            loaded_count = 0
-            for f in sorted(files):
-                try:
-                    self.load_dataset_file(str(f))
-                    loaded_count += 1
-                except Exception as ex:
-                    print(f"Error loading {f}: {ex}")
+            combine = True
+            if hasattr(self, 'chk_scan_combine') and self.chk_scan_combine is not None:
+                combine = bool(self.chk_scan_combine.value)
 
-            ui.notify(f"Imported {loaded_count} datasets from directory", type='positive')
-            if loaded_count > 0:
+            if combine and len(files) > 1:
+                parquet_files = [str(f) for f in files if f.name.lower().endswith(('.parquet', '.pq', '.snappy.parquet'))]
+                csv_files = [str(f) for f in files if f.name.lower().endswith(('.csv', '.tsv', '.csv.gz'))]
+                excel_files = [str(f) for f in files if f.name.lower().endswith(('.xlsx', '.xls'))]
+                json_files = [str(f) for f in files if f.name.lower().endswith(('.json', '.jsonl', '.ndjson'))]
+
+                groups_to_load = []
+                if parquet_files:
+                    groups_to_load.append(parquet_files)
+                if csv_files:
+                    groups_to_load.append(csv_files)
+                if excel_files:
+                    groups_to_load.append(excel_files)
+                if json_files:
+                    groups_to_load.append(json_files)
+
+                for group in groups_to_load:
+                    tbl_alias = custom_alias
+                    if not tbl_alias and len(groups_to_load) > 1:
+                        tbl_alias = f"{p.name}_{Path(group[0]).suffix.strip('.')}"
+                    elif not tbl_alias:
+                        tbl_alias = p.name
+                    self.load_dataset_files(group, custom_table_name=tbl_alias)
+
+                ui.notify(f"Combined {len(files)} files into unified dataset '{custom_alias or p.name}'", type='positive')
                 self.navigate_to('explorer')
+            else:
+                loaded_count = 0
+                for f in sorted(files):
+                    try:
+                        self.load_dataset_file(str(f))
+                        loaded_count += 1
+                    except Exception as ex:
+                        print(f"Error loading {f}: {ex}")
+
+                ui.notify(f"Imported {loaded_count} datasets from directory", type='positive')
+                if loaded_count > 0:
+                    self.navigate_to('explorer')
+
+    def load_dataset_files(self, file_paths: list[str], custom_table_name: Optional[str] = None):
+        """Extract metadata, load data, register into DuckDB and Dataset registry for multiple files merged into 1 table."""
+        if not file_paths:
+            return
+        if len(file_paths) == 1:
+            return self.load_dataset_file(file_paths[0], custom_table_name=custom_table_name)
+
+        normalized_paths = [normalize_file_path(p) for p in file_paths]
+        resolved_paths = [str(Path(p).resolve()) for p in normalized_paths]
+        resolved_paths = [p for p in resolved_paths if os.path.exists(p)]
+        if not resolved_paths:
+            raise FileNotFoundError("None of the specified files exist on disk.")
+
+        first_fname = os.path.basename(resolved_paths[0])
+        is_excel = first_fname.lower().endswith(('.xlsx', '.xls'))
+        is_csv = first_fname.lower().endswith(('.csv', '.tsv', '.csv.gz'))
+        is_json = first_fname.lower().endswith(('.json', '.jsonl', '.ndjson'))
+        fmt_name = "Excel" if is_excel else ("CSV" if is_csv else ("JSON" if is_json else "Parquet"))
+
+        # Determine table name and display name
+        if custom_table_name and custom_table_name.strip():
+            base_tbl = sanitize_table_name(custom_table_name.strip())
+            display_title = custom_table_name.strip()
+        else:
+            basenames = [os.path.basename(p) for p in resolved_paths]
+            stripped = [re.sub(r'(\.snappy)?\.(parquet|csv|tsv|xlsx|xls|jsonl|ndjson|json|gz)$', '', b, flags=re.I) for b in basenames]
+            common = os.path.commonprefix(stripped).strip('_- .')
+
+            parent_name = Path(resolved_paths[0]).parent.name
+            if len(common) >= 3 and not common.lower().startswith(('part_0', 'part-0')):
+                base_tbl = sanitize_table_name(common)
+                display_title = common
+            elif parent_name and parent_name not in ('data_uploads', 'tmp', 'temp'):
+                base_tbl = sanitize_table_name(parent_name)
+                display_title = parent_name
+            else:
+                base_tbl = sanitize_table_name(f"{stripped[0]}_merged")
+                display_title = f"{stripped[0]} (merged)"
+
+        display_name = f"{display_title} ({len(resolved_paths)} files)"
+
+        # Airtight Deduplication
+        existing_key = None
+        for k, d in self.datasets.items():
+            if d.get('file_paths') == resolved_paths or d.get('table_name') == base_tbl:
+                existing_key = k
+                break
+
+        if existing_key and not custom_table_name:
+            tbl_name = existing_key
+        else:
+            tbl_name = base_tbl
+            counter = 2
+            while (tbl_name in self.datasets and tbl_name != existing_key) or tbl_name == 'parquet_data':
+                tbl_name = f"{base_tbl}_{counter}"
+                counter += 1
+
+        if existing_key and existing_key != tbl_name:
+            self.session.query_engine.unregister_table(existing_key)
+            self.datasets.pop(existing_key, None)
+            GLOBAL_DATASETS.pop(existing_key, None)
+
+        engine = ParquetEngine()
+        metadata = engine.extract_multi_file_metadata(resolved_paths)
+
+        sz = metadata.file_size_bytes
+        if sz >= 1024 * 1024 * 1024:
+            sz_str = f"{sz / (1024 * 1024 * 1024):.2f} GB"
+        elif sz >= 1024 * 1024:
+            sz_str = f"{sz / (1024 * 1024):.1f} MB"
+        elif sz >= 1024:
+            sz_str = f"{sz / 1024:.1f} KB"
+        else:
+            sz_str = f"{sz} B"
+
+        if metadata.num_rows > 150000:
+            engine.load_lazy(resolved_paths)
+            df = engine.load_chunk(offset=0, limit=1000, file_path=resolved_paths).data
+        else:
+            df = engine.load_full(resolved_paths)
+
+        if is_excel:
+            if df is not None and len(df) > 0:
+                self.session.query_engine.register_table(tbl_name, df)
+        else:
+            self.session.query_engine.register_file_view(
+                tbl_name, resolved_paths, preview_df=df, total_rows=metadata.num_rows
+            )
+
+        self.datasets[tbl_name] = {
+            'table_name': tbl_name,
+            'display_name': display_name,
+            'file_name': f"{len(resolved_paths)} files ({Path(resolved_paths[0]).name} ...)",
+            'file_path': resolved_paths[0],
+            'file_paths': resolved_paths,
+            'is_multi_file': True,
+            'format': fmt_name,
+            'metadata': metadata,
+            'df': df,
+            'size_str': sz_str,
+            'rows': metadata.num_rows,
+            'cols': metadata.num_columns,
+            'groups': metadata.num_row_groups,
+            'memory_mb': max(metadata.estimated_memory_bytes // (1024 * 1024), 1)
+        }
+        GLOBAL_DATASETS[tbl_name] = self.datasets[tbl_name]
+
+        if self.active_table is None or self.active_table not in self.datasets or custom_table_name:
+            self.set_active_dataset(tbl_name)
+        else:
+            self._render_cards_contents()
+            self._render_workbook_tabs()
+            self._update_sql_tables_bar()
+
+        save_catalog_registry(self.datasets)
+        self._log_perf(f"Registered multi-file {fmt_name} table '{tbl_name}' from {len(resolved_paths)} files ({metadata.num_rows:,} rows)")
+
 
     def _load_sample_pack(self):
         """One-click load the multi-file demo pack (Parquet + CSV)."""
@@ -1146,8 +1387,9 @@ class DataStudioApp:
                 if d['df'] is not None and len(d['df']) > 0:
                     self.session.query_engine.register_table('parquet_data', d['df'])
             else:
+                target_paths = d.get('file_paths') if d.get('is_multi_file') else d['file_path']
                 self.session.query_engine.register_file_view(
-                    'parquet_data', d['file_path'], preview_df=d['df'], total_rows=d['rows']
+                    'parquet_data', target_paths, preview_df=d['df'], total_rows=d['rows']
                 )
 
             # Update Top Header
@@ -1660,17 +1902,17 @@ class DataStudioApp:
 
         try:
             t0 = time.perf_counter()
-            result_df = self.session.query_engine.execute(query.strip())
+            # Stream max 10,000 rows for interactive grid viewport to prevent memory exhaustion and connection drops
+            result_df = self.session.query_engine.execute(query.strip(), max_rows=10000)
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
-            if len(result_df) > 10000:
-                display_df = result_df.head(10000)
+            tot = self.datasets[self.active_table]['rows'] if (self.active_table and self.active_table in self.datasets) else len(result_df)
+            if len(result_df) >= 10000 and tot > 10000:
                 if self.badge_formula_rows:
-                    self.badge_formula_rows.set_text(f"Showing 10,000 / {len(result_df):,} rows (capped)")
-                self._render_grid_contents(query_df=display_df)
+                    self.badge_formula_rows.set_text(f"10,000 / {tot:,} rows (capped)")
+                self._render_grid_contents(query_df=result_df)
             else:
                 if self.badge_formula_rows:
-                    tot = self.datasets[self.active_table]['rows'] if (self.active_table and self.active_table in self.datasets) else len(result_df)
                     self.badge_formula_rows.set_text(f"{len(result_df):,} / {tot:,} rows")
                 self._render_grid_contents(query_df=result_df)
 
@@ -2317,8 +2559,8 @@ class DataStudioApp:
                         label='Chart Type'
                     ).props('dense outlined rounded').classes('w-44 text-xs')
 
-                    self.cmb_chart_x = ui.select([], label='Dimension (X-Axis)').props('dense outlined rounded').classes('w-52 text-xs')
-                    self.cmb_chart_y = ui.select([], label='Measure (Y-Axis)').props('dense outlined rounded').classes('w-52 text-xs')
+                    self.cmb_chart_x = ui.select([], label='Dimension (X-Axis)', with_input=True).props('dense outlined rounded').classes('w-52 text-xs')
+                    self.cmb_chart_y = ui.select([], label='Measure (Y-Axis)', with_input=True).props('dense outlined rounded').classes('w-52 text-xs')
 
                     self.cmb_chart_agg = ui.select(
                         ['COUNT', 'SUM', 'AVG (Mean)', 'MIN', 'MAX', 'MEDIAN', 'STD DEV', 'None (Raw / Sampled)'],
@@ -2326,7 +2568,7 @@ class DataStudioApp:
                         label='Aggregation'
                     ).props('dense outlined rounded').classes('w-44 text-xs')
 
-                    self.cmb_chart_color = ui.select([], label='Color / Group by').props('dense outlined rounded').classes('w-48 text-xs')
+                    self.cmb_chart_color = ui.select([], label='Color / Group by', with_input=True).props('dense outlined rounded').classes('w-48 text-xs')
 
                 # Controls Toolbar: Tier 2 (Visual Styling, Grid, Top-N & Layout)
                 with ui.row().classes('w-full items-center gap-3 flex-wrap border-t border-gray-200/60 dark:border-gray-800/60 pt-2'):
@@ -2395,7 +2637,7 @@ class DataStudioApp:
 
             # Column selector
             with ui.row().classes('items-center gap-3'):
-                self.cmb_profiler_col = ui.select([], label='Select Column to Profile').props('dense outlined rounded').classes('w-72 text-xs')
+                self.cmb_profiler_col = ui.select([], label='Select Column to Profile', with_input=True).props('dense outlined rounded').classes('w-72 text-xs')
                 ui.button('Analyze Column', icon='insights', on_click=self._profile_column).classes('modern-btn-primary text-xs')
 
             # Profiler results container
@@ -2876,11 +3118,12 @@ class DataStudioApp:
         try:
             self._sync_query_engine_tables()
             t0 = time.perf_counter()
-            result_df = self.session.query_engine.execute(query)
+            # Stream max 10,000 rows for interactive table viewport to prevent event loop starvation
+            result_df = self.session.query_engine.execute(query, max_rows=10000)
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
             if len(result_df) > 5000:
-                self.badge_sql_rows.set_text(f"Showing 5,000 / {len(result_df):,} rows")
+                self.badge_sql_rows.set_text(f"Showing 5,000 / {len(result_df):,} rows (capped)")
                 self.datatable_sql.rows = result_df.head(5000).to_dicts()
             else:
                 self.badge_sql_rows.set_text(f"{len(result_df):,} rows")
@@ -3331,9 +3574,18 @@ def sheet_view(table_name: str):
 
     # Standalone Query Engine for this window
     query_engine = SQLQueryEngine()
-    if df is not None and len(df) > 0:
-        query_engine.register_table(table_name, df)
-        query_engine.register_table('parquet_data', df)
+    if fmt == 'Excel':
+        if df is not None and len(df) > 0:
+            query_engine.register_table(table_name, df)
+            query_engine.register_table('parquet_data', df)
+    else:
+        target_paths = dataset.get('file_paths') if dataset.get('is_multi_file') else dataset.get('file_path')
+        if target_paths:
+            query_engine.register_file_view(table_name, target_paths, preview_df=df, total_rows=dataset['rows'])
+            query_engine.register_file_view('parquet_data', target_paths, preview_df=df, total_rows=dataset['rows'])
+        elif df is not None and len(df) > 0:
+            query_engine.register_table(table_name, df)
+            query_engine.register_table('parquet_data', df)
 
     all_initial_cols = list(df.columns) if df is not None else []
     state = {
@@ -3355,7 +3607,10 @@ def sheet_view(table_name: str):
             lbl_dialog_col_count = ui.badge(f"{len(all_initial_cols)}/{len(all_initial_cols)}", color='indigo').props('rounded outline text-[10px]')
             ui.button(icon='close', on_click=dlg_columns.close).props('dense flat round size="sm"').classes('text-gray-400')
 
-        txt_dialog_search = ui.input(placeholder='Search columns...').props('dense outlined rounded clearable').classes('w-full text-xs')
+        txt_dialog_search = ui.input(
+            placeholder='Search columns...',
+            on_change=lambda e: _refresh_dialog_columns(e.value)
+        ).props('dense outlined rounded clearable').classes('w-full text-xs')
 
         with ui.row().classes('w-full items-center justify-between text-xs'):
             with ui.row().classes('items-center gap-1'):
@@ -3406,14 +3661,19 @@ def sheet_view(table_name: str):
 
         container_dialog_cols = ui.column().classes('w-full flex-1 overflow-y-auto gap-1 pr-1 max-h-[50vh]')
 
-        def _refresh_dialog_columns():
+        def _refresh_dialog_columns(term_val=None):
             container_dialog_cols.clear()
             state['col_checkboxes'].clear()
-            term = (txt_dialog_search.value or '').strip().lower()
+            if term_val is not None:
+                term = str(term_val).strip().lower()
+            else:
+                term = (txt_dialog_search.value or '').strip().lower() if txt_dialog_search else ''
             with container_dialog_cols:
+                matching_count = 0
                 for col in all_initial_cols:
                     if term and term not in col.lower():
                         continue
+                    matching_count += 1
                     dt_str = str(df.schema.get(col, '')) if df is not None else ''
                     is_num = any(t in dt_str.lower() for t in ('int', 'float', 'decimal', 'numeric'))
                     b_color = 'emerald' if is_num else 'indigo'
@@ -3434,7 +3694,9 @@ def sheet_view(table_name: str):
                         state['col_checkboxes'][col] = chk
                         ui.badge(dt_str, color=b_color).props('rounded outline').classes('text-[9px] px-1 py-0 ml-1')
 
-        txt_dialog_search.on('input', _refresh_dialog_columns)
+                if matching_count == 0:
+                    ui.label(f"No columns matching '{term}'").classes('text-xs text-gray-400 p-2 italic')
+
         _refresh_dialog_columns()
 
     # Window Header
@@ -3550,6 +3812,8 @@ def sheet_view(table_name: str):
 
         def _render_standalone_grid(data_df):
             grid_box.clear()
+            if data_df is not None and len(data_df) > 10000:
+                data_df = data_df.head(10000)
             state['last_result_df'] = data_df
             with grid_box:
                 if data_df is None or len(data_df) == 0:
@@ -3704,9 +3968,14 @@ def sheet_view(table_name: str):
                 return
             try:
                 t0 = time.perf_counter()
-                res = query_engine.execute(q)
+                # Stream max 10,000 rows for interactive grid viewport to prevent memory crash and socket drops
+                res = query_engine.execute(q, max_rows=10000)
                 dt_ms = (time.perf_counter() - t0) * 1000
-                badge_rows.set_text(f"{len(res):,} / {dataset['rows']:,} rows")
+                total_ds = dataset.get('rows', len(res))
+                if len(res) >= 10000 and total_ds > 10000:
+                    badge_rows.set_text(f"10,000 / {total_ds:,} rows (capped)")
+                else:
+                    badge_rows.set_text(f"{len(res):,} / {total_ds:,} rows")
                 badge_latency.set_text(f"⚡ {dt_ms:.1f} ms")
                 _render_standalone_grid(res)
             except Exception as ex:

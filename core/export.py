@@ -68,11 +68,11 @@ class ExportService:
         is_json = escaped_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
 
         if is_csv:
-            reader = f"read_csv_auto('{escaped_path}')"
+            reader = f"read_csv_auto('{escaped_path}', header=true, null_padding=true, ignore_errors=true, union_by_name=true)"
         elif is_json:
-            reader = f"read_json_auto('{escaped_path}')"
+            reader = f"read_json_auto('{escaped_path}', union_by_name=true)"
         else:
-            reader = f"read_parquet('{escaped_path}')"
+            reader = f"read_parquet('{escaped_path}', union_by_name=true)"
 
         notebook = {
             "cells": [
@@ -147,11 +147,11 @@ class ExportService:
         is_json = escaped_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
 
         if is_csv:
-            reader = f"read_csv_auto('{escaped_path}')"
+            reader = f"read_csv_auto('{escaped_path}', header=true, null_padding=true, ignore_errors=true, union_by_name=true)"
         elif is_json:
-            reader = f"read_json_auto('{escaped_path}')"
+            reader = f"read_json_auto('{escaped_path}', union_by_name=true)"
         else:
-            reader = f"read_parquet('{escaped_path}')"
+            reader = f"read_parquet('{escaped_path}', union_by_name=true)"
 
         return f'''"""
 Data Studio Pro Generated Script

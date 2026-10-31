@@ -4,7 +4,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -160,7 +160,7 @@ class ParquetEngine:
 
         if is_csv:
             sep = '\t' if file_path.lower().endswith('.tsv') else ','
-            lf = pl.scan_csv(file_path, separator=sep, infer_schema_length=10000, ignore_errors=True)
+            lf = pl.scan_csv(file_path, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True)
             schema_dict = lf.collect_schema()
             schema = [
                 ColumnInfo(name=col, dtype=str(dt), nullable=True)
@@ -270,11 +270,186 @@ class ParquetEngine:
         )
         return self._metadata
 
-    def load_lazy(self, file_path: Optional[str] = None) -> pl.LazyFrame:
-        """Load file as a lazy frame for memory-efficient processing."""
+    def extract_multi_file_metadata(self, file_paths: list[str]) -> FileMetadata:
+        """Extract combined metadata across a collection of files (e.g. partitioned dataset)."""
+        if not file_paths:
+            raise ValueError("No file paths provided")
+        clean_paths = [str(Path(p).resolve()) for p in file_paths]
+        self._file_path = clean_paths
+
+        first_path = clean_paths[0]
+        is_csv = first_path.lower().endswith(('.csv', '.tsv', '.csv.gz'))
+        is_excel = first_path.lower().endswith(('.xlsx', '.xls'))
+        is_json = first_path.lower().endswith(('.json', '.jsonl', '.ndjson'))
+
+        total_size = sum(os.path.getsize(p) for p in clean_paths if os.path.exists(p))
+
+        if is_excel:
+            dfs = [pl.read_excel(p, engine='openpyxl') for p in clean_paths]
+            combined = pl.concat(dfs, how='diagonal_relaxed')
+            schema = [
+                ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                for col, dt in combined.schema.items()
+            ]
+            self._metadata = FileMetadata(
+                file_path=clean_paths[0],
+                num_rows=len(combined),
+                num_columns=len(schema),
+                num_row_groups=len(clean_paths),
+                format_version="Excel (Multi-file)",
+                created_by=f"OpenPyXL ({len(clean_paths)} files)",
+                schema=schema,
+                file_size_bytes=total_size,
+                estimated_memory_bytes=total_size * 3,
+            )
+            return self._metadata
+
+        if is_csv:
+            sep = '\t' if first_path.lower().endswith('.tsv') else ','
+            try:
+                lf = pl.concat(
+                    [pl.scan_csv(p, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True) for p in clean_paths],
+                    how='diagonal_relaxed'
+                )
+            except Exception:
+                lf = pl.scan_csv(clean_paths, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True)
+            schema_dict = lf.collect_schema()
+            schema = [
+                ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                for col, dt in schema_dict.items()
+            ]
+            try:
+                num_rows = lf.select(pl.len()).collect().item()
+            except Exception:
+                num_rows = 0
+            self._metadata = FileMetadata(
+                file_path=clean_paths[0],
+                num_rows=num_rows,
+                num_columns=len(schema),
+                num_row_groups=len(clean_paths),
+                format_version="CSV (Multi-file)",
+                created_by=f"Polars CSV ({len(clean_paths)} files)",
+                schema=schema,
+                file_size_bytes=total_size,
+                estimated_memory_bytes=total_size * 2,
+            )
+            return self._metadata
+
+        if is_json:
+            if first_path.lower().endswith(('.jsonl', '.ndjson')):
+                try:
+                    lf = pl.concat([pl.scan_ndjson(p) for p in clean_paths], how='diagonal_relaxed')
+                except Exception:
+                    lf = pl.scan_ndjson(clean_paths)
+                schema_dict = lf.collect_schema()
+                schema = [
+                    ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                    for col, dt in schema_dict.items()
+                ]
+                try:
+                    num_rows = lf.select(pl.len()).collect().item()
+                except Exception:
+                    num_rows = 0
+            else:
+                dfs = [pl.read_json(p) for p in clean_paths]
+                combined = pl.concat(dfs, how='diagonal_relaxed')
+                schema = [
+                    ColumnInfo(name=col, dtype=str(dt), nullable=True)
+                    for col, dt in combined.schema.items()
+                ]
+                num_rows = len(combined)
+            self._metadata = FileMetadata(
+                file_path=clean_paths[0],
+                num_rows=num_rows,
+                num_columns=len(schema),
+                num_row_groups=len(clean_paths),
+                format_version="JSON (Multi-file)",
+                created_by=f"Polars JSON ({len(clean_paths)} files)",
+                schema=schema,
+                file_size_bytes=total_size,
+                estimated_memory_bytes=total_size * 2,
+            )
+            return self._metadata
+
+        # Parquet multi-file
+        total_rows = 0
+        total_groups = 0
+        first_pf = None
+        seen_cols: dict[str, ColumnInfo] = {}
+        for p in clean_paths:
+            try:
+                pf = pq.ParquetFile(p, memory_map=True)
+                if first_pf is None:
+                    first_pf = pf
+                total_rows += pf.metadata.num_rows
+                total_groups += pf.metadata.num_row_groups
+                for field in pf.schema_arrow:
+                    if field.name not in seen_cols:
+                        seen_cols[field.name] = ColumnInfo(
+                            name=field.name,
+                            dtype=str(field.type),
+                            nullable=True,
+                        )
+            except Exception as ex:
+                print(f"Error inspecting parquet file {p}: {ex}")
+
+        if first_pf is None:
+            raise ValueError("Could not read any valid parquet files")
+
+        schema = list(seen_cols.values())
+
+        self._metadata = FileMetadata(
+            file_path=clean_paths[0],
+            num_rows=total_rows,
+            num_columns=len(schema),
+            num_row_groups=total_groups,
+            format_version=str(first_pf.metadata.format_version),
+            created_by=f"PyArrow Multi-file ({len(clean_paths)} partitions)",
+            schema=schema,
+            file_size_bytes=total_size,
+            estimated_memory_bytes=total_size * 2,
+        )
+        return self._metadata
+
+    def load_lazy(self, file_path: Optional[Union[str, list[str]]] = None) -> pl.LazyFrame:
+        """Load file or list of files as a lazy frame for memory-efficient processing."""
         path = file_path or self._file_path
         if not path:
             raise ValueError("No file path provided")
+
+        if isinstance(path, (list, tuple)):
+            clean_paths = [str(Path(p).resolve()) for p in path]
+            self._file_path = clean_paths
+            first = clean_paths[0]
+            if first.lower().endswith(('.xlsx', '.xls')):
+                dfs = [pl.read_excel(p, engine='openpyxl') for p in clean_paths]
+                self._full_df = pl.concat(dfs, how='diagonal_relaxed')
+                self._lazy_frame = self._full_df.lazy()
+            elif first.lower().endswith(('.jsonl', '.ndjson')):
+                try:
+                    self._lazy_frame = pl.concat([pl.scan_ndjson(p) for p in clean_paths], how='diagonal_relaxed')
+                except Exception:
+                    self._lazy_frame = pl.scan_ndjson(clean_paths)
+            elif first.lower().endswith('.json'):
+                dfs = [pl.read_json(p) for p in clean_paths]
+                self._full_df = pl.concat(dfs, how='diagonal_relaxed')
+                self._lazy_frame = self._full_df.lazy()
+            elif first.lower().endswith(('.csv', '.tsv', '.csv.gz')):
+                sep = '\t' if first.lower().endswith('.tsv') else ','
+                try:
+                    self._lazy_frame = pl.concat(
+                        [pl.scan_csv(p, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True) for p in clean_paths],
+                        how='diagonal_relaxed'
+                    )
+                except Exception:
+                    self._lazy_frame = pl.scan_csv(clean_paths, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True)
+            else:
+                try:
+                    self._lazy_frame = pl.concat([pl.scan_parquet(p) for p in clean_paths], how='diagonal_relaxed')
+                except Exception:
+                    self._lazy_frame = pl.scan_parquet(clean_paths)
+            return self._lazy_frame
+
         self._file_path = str(Path(path).resolve())
         path = self._file_path
 
@@ -288,7 +463,7 @@ class ParquetEngine:
             self._lazy_frame = df.lazy()
         elif path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
             sep = '\t' if path.lower().endswith('.tsv') else ','
-            self._lazy_frame = pl.scan_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True)
+            self._lazy_frame = pl.scan_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True)
         else:
             self._lazy_frame = pl.scan_parquet(path)
         return self._lazy_frame
@@ -297,14 +472,12 @@ class ParquetEngine:
         self,
         offset: int = 0,
         limit: int = 1000,
-        file_path: Optional[str] = None,
+        file_path: Optional[Union[str, list[str]]] = None,
     ) -> DataChunk:
         """Load a chunk of data for pagination."""
         path = file_path or self._file_path
         if not path:
             raise ValueError("No file path provided")
-        self._file_path = str(Path(path).resolve())
-        path = self._file_path
 
         lf = self.load_lazy(path)
         df = lf.slice(offset, limit).collect()
@@ -316,11 +489,17 @@ class ParquetEngine:
             total_rows=total,
         )
 
-    def load_full(self, file_path: Optional[str] = None) -> pl.DataFrame:
-        """Load entire file into memory."""
+    def load_full(self, file_path: Optional[Union[str, list[str]]] = None) -> pl.DataFrame:
+        """Load entire file or files into memory."""
         path = file_path or self._file_path
         if not path:
             raise ValueError("No file path provided")
+
+        if isinstance(path, (list, tuple)):
+            lf = self.load_lazy(path)
+            self._full_df = lf.collect()
+            return self._full_df
+
         self._file_path = str(Path(path).resolve())
         path = self._file_path
 
@@ -332,7 +511,7 @@ class ParquetEngine:
             self._full_df = pl.read_json(path)
         elif path.lower().endswith(('.csv', '.tsv', '.csv.gz')):
             sep = '\t' if path.lower().endswith('.tsv') else ','
-            self._full_df = pl.read_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True)
+            self._full_df = pl.read_csv(path, separator=sep, infer_schema_length=10000, ignore_errors=True, truncate_ragged_lines=True)
         else:
             self._full_df = pl.read_parquet(path)
         self._lazy_frame = self._full_df.lazy()
@@ -341,14 +520,12 @@ class ParquetEngine:
     def load_sample(
         self,
         n_rows: int = 1000,
-        file_path: Optional[str] = None,
+        file_path: Optional[Union[str, list[str]]] = None,
     ) -> pl.DataFrame:
         """Load a sample of rows."""
         path = file_path or self._file_path
         if not path:
             raise ValueError("No file path provided")
-        self._file_path = str(Path(path).resolve())
-        path = self._file_path
 
         total_rows = self.metadata.num_rows if self.metadata else None
         if total_rows and n_rows >= total_rows:
@@ -356,6 +533,7 @@ class ParquetEngine:
 
         lf = self.load_lazy(path)
         return lf.limit(n_rows).collect()
+
 
     def filter_data(
         self,
