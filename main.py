@@ -207,9 +207,11 @@ class DataStudioApp:
 
         # Profiler Page refs
         self.cmb_profiler_col = None
+        self.lbl_profiler_table = None
         self.container_profiler_results = None
 
         # Visualizations Page refs
+        self.lbl_viz_table = None
         self.cmb_chart_type = None
         self.cmb_chart_x = None
         self.cmb_chart_y = None
@@ -350,6 +352,11 @@ class DataStudioApp:
         self._render_right_drawer()
         self._render_top_header()
         self._render_page_containers()
+
+        if self.active_table and self.active_table in self.datasets:
+            self.set_active_dataset(self.active_table, silent=True)
+        else:
+            self._update_dropdown_columns()
 
         self.navigate_to("catalog")
         self._update_status('Ready', 'positive')
@@ -627,6 +634,18 @@ class DataStudioApp:
         }
         if self.lbl_page_title:
             self.lbl_page_title.set_text(titles.get(page_id, page_id.title()))
+
+        # Ensure page-specific data & dropdowns are synchronized on page switch
+        if page_id in ('profiler', 'visualize'):
+            self._update_dropdown_columns()
+        elif page_id == 'schema':
+            self._update_schema_tab()
+        elif page_id == 'row_groups':
+            self._update_row_groups_tab()
+        elif page_id == 'explorer':
+            self._update_drawer_column_list()
+        elif page_id == 'sql':
+            self._update_sql_tables_bar()
 
     # ==========================================
     # TOP HEADER BAR
@@ -1371,7 +1390,7 @@ class DataStudioApp:
         save_catalog_registry(self.datasets)
         self._log_perf(f"Registered {fmt_name} table '{tbl_name}' (alias '{display_name}') from '{fname}' ({metadata.num_rows:,} rows)")
 
-    def set_active_dataset(self, tbl_name: str):
+    def set_active_dataset(self, tbl_name: str, silent: bool = False):
         """Set a dataset as the active focus across all tabs and pages."""
         if not tbl_name or tbl_name not in self.datasets:
             return
@@ -1421,11 +1440,12 @@ class DataStudioApp:
             self._update_dropdown_columns()
             self._update_sql_tables_bar()
 
-            try:
-                display_title = d.get('display_name') or d['file_name']
-                ui.notify(f"Active sheet: '{display_title}' ({d['format']})", type='info')
-            except Exception:
-                pass
+            if not silent:
+                try:
+                    display_title = d.get('display_name') or d['file_name']
+                    ui.notify(f"Active sheet: '{display_title}' ({d['format']})", type='info')
+                except Exception:
+                    pass
         finally:
             self._is_updating_dataset = False
 
@@ -2547,6 +2567,7 @@ class DataStudioApp:
                     ui.label('Visualizations & Analytics Studio').classes('text-lg font-bold')
                     ui.label('High-performance Polars multi-dimensional aggregations, grouping, styling, and charts').classes('text-xs text-gray-500')
                 with ui.row().classes('items-center gap-2'):
+                    self.lbl_viz_table = ui.badge(self.active_table or 'No dataset', color='indigo').props('rounded outline').classes('text-xs font-mono')
                     ui.button('Swap Axes', icon='swap_horiz', on_click=self._swap_chart_axes).props('dense outline rounded').classes('text-xs')
                     ui.button('Render Chart', icon='auto_graph', on_click=self._generate_chart).classes('modern-btn-primary text-xs font-bold')
 
@@ -2634,11 +2655,15 @@ class DataStudioApp:
                 with ui.column().classes('gap-0'):
                     ui.label('Column Profiler & Distributions').classes('text-lg font-bold')
                     ui.label('Multi-threaded SIMD statistics and frequency distributions for active dataset').classes('text-xs text-gray-500')
+                self.lbl_profiler_table = ui.badge(self.active_table or 'No dataset', color='indigo').props('rounded outline').classes('text-xs font-mono')
 
             # Column selector
-            with ui.row().classes('items-center gap-3'):
+            with ui.row().classes('items-center gap-3 flex-wrap'):
                 self.cmb_profiler_col = ui.select([], label='Select Column to Profile', with_input=True).props('dense outlined rounded').classes('w-72 text-xs')
-                ui.button('Analyze Column', icon='insights', on_click=self._profile_column).classes('modern-btn-primary text-xs')
+                ui.button('Analyze Column', icon='insights', on_click=self._profile_column).classes('modern-btn-primary text-xs font-bold')
+
+            # Populate column choices immediately if dataset is active
+            self._update_dropdown_columns()
 
             # Profiler results container
             self.container_profiler_results = ui.column().classes('w-full gap-4')
@@ -2926,24 +2951,49 @@ class DataStudioApp:
 
     def _update_dropdown_columns(self):
         """Update column select options in Visualizer and Profiler."""
-        df = self.current_df
-        if df is None:
+        cols = []
+        if self.current_df is not None:
+            cols = list(self.current_df.columns)
+        elif self.current_metadata and self.current_metadata.schema:
+            cols = [c.name for c in self.current_metadata.schema]
+        elif self.active_table and self.active_table in self.datasets:
+            d = self.datasets[self.active_table]
+            if d.get('metadata') and d['metadata'].schema:
+                cols = [c.name for c in d['metadata'].schema]
+            elif d.get('df') is not None:
+                cols = list(d['df'].columns)
+
+        if not cols and self.active_table:
+            try:
+                res = self.session.query_engine.execute(f'SELECT * FROM "{self.active_table}" LIMIT 0')
+                cols = list(res.columns)
+            except Exception:
+                pass
+
+        if hasattr(self, 'lbl_profiler_table') and self.lbl_profiler_table:
+            self.lbl_profiler_table.set_text(self.active_table or 'No dataset')
+        if hasattr(self, 'lbl_viz_table') and self.lbl_viz_table:
+            self.lbl_viz_table.set_text(self.active_table or 'No dataset')
+
+        if not cols:
             return
-        cols = list(df.columns)
+
         if self.cmb_chart_x:
             self.cmb_chart_x.set_options(cols)
-            if cols:
+            if cols and (not self.cmb_chart_x.value or self.cmb_chart_x.value not in cols):
                 self.cmb_chart_x.value = cols[0]
         if self.cmb_chart_y:
             self.cmb_chart_y.set_options(['None'] + cols)
-            self.cmb_chart_y.value = 'None'
+            if not self.cmb_chart_y.value or (self.cmb_chart_y.value != 'None' and self.cmb_chart_y.value not in cols):
+                self.cmb_chart_y.value = 'None'
         if hasattr(self, 'cmb_chart_color') and self.cmb_chart_color:
             self.cmb_chart_color.set_options(['None'] + cols)
-            self.cmb_chart_color.value = 'None'
+            if not self.cmb_chart_color.value or (self.cmb_chart_color.value != 'None' and self.cmb_chart_color.value not in cols):
+                self.cmb_chart_color.value = 'None'
 
         if self.cmb_profiler_col:
             self.cmb_profiler_col.set_options(cols)
-            if cols:
+            if cols and (not self.cmb_profiler_col.value or self.cmb_profiler_col.value not in cols):
                 self.cmb_profiler_col.value = cols[0]
 
     # ==========================================
@@ -3364,12 +3414,24 @@ LIMIT 50;"""
     # ==========================================
     def _profile_column(self):
         """Analyze selected column of active dataset."""
-        df = self.current_df
-        if df is None:
-            return
-        col = self.cmb_profiler_col.value
+        col = self.cmb_profiler_col.value if self.cmb_profiler_col else None
         if not col:
-            ui.notify('Please select a column', type='warning')
+            ui.notify('Please select a column to profile', type='warning')
+            return
+
+        df = self.current_df
+        if df is None or col not in df.columns:
+            if not self.active_table or self.active_table not in self.datasets:
+                ui.notify('No active dataset loaded', type='warning')
+                return
+            try:
+                df = self.session.query_engine.execute(f'SELECT "{col}" FROM "{self.active_table}" LIMIT 50000')
+            except Exception as ex:
+                ui.notify(f"Could not load column data for profiling: {ex}", type='negative')
+                return
+
+        if df is None or col not in df.columns:
+            ui.notify(f"Column '{col}' not found in active dataset", type='warning')
             return
 
         profiler = ColumnProfiler(df)

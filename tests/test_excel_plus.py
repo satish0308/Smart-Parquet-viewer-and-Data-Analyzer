@@ -407,3 +407,30 @@ def test_column_search_filter_in_drawer():
     app._update_drawer_column_list(term="")
     assert len(app.col_checkboxes) == 5
 
+
+def test_column_profiler_dropdown_populated():
+    """Verify that the Column Profiler dropdown is populated with columns upon load and page navigation."""
+    app = DataStudioApp()
+    app.start()
+
+    app.load_dataset_file("sample_data/budget.xlsx")
+    tbl = next(k for k, d in app.datasets.items() if d['format'] == 'Excel')
+    app.set_active_dataset(tbl)
+
+    # Profiler dropdown must have options populated
+    assert app.cmb_profiler_col is not None
+    assert len(app.cmb_profiler_col.options) == 5
+    assert "Department" in app.cmb_profiler_col.options
+    assert "Budget_USD" in app.cmb_profiler_col.options
+    assert app.cmb_profiler_col.value in app.cmb_profiler_col.options
+
+    # Navigate to profiler page
+    app.navigate_to("profiler")
+    assert len(app.cmb_profiler_col.options) == 5
+
+    # Run profiling on a column
+    app.cmb_profiler_col.value = "Budget_USD"
+    app._profile_column()
+    # container_profiler_results must not be empty
+    assert len(app.container_profiler_results.default_slot.children) > 0
+
